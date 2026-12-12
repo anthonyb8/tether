@@ -128,7 +128,7 @@ fn running() -> bool {
     status.is_ok_and(|out| out.status.success())
 }
 
-fn systemctl(args: &[&str]) -> Result<()> {
+pub fn systemctl(args: &[&str]) -> Result<()> {
     run("systemctl", &[&["--user"], args].concat())
 }
 
@@ -171,11 +171,16 @@ fn file() -> Result<PathBuf> {
     if cfg!(target_os = "macos") {
         return Ok(home()?.join(format!("Library/LaunchAgents/{LABEL}.plist")));
     }
+    Ok(systemd_user_dir()?.join(UNIT))
+}
+
+/// Where this user's own systemd units go.
+pub fn systemd_user_dir() -> Result<PathBuf> {
     let config = match std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => home()?.join(".config"),
     };
-    Ok(config.join("systemd/user").join(UNIT))
+    Ok(config.join("systemd/user"))
 }
 
 /// Where a background connect's messages go on macOS. On Linux they go to the
@@ -304,25 +309,44 @@ pub fn desktop_env(cmd: &mut Command) -> &mut Command {
     {
         return cmd;
     }
-    let Ok(out) = Command::new("systemctl")
-        .args(["--user", "show-environment"])
-        .stdin(Stdio::null())
-        .output()
-    else {
-        return cmd;
-    };
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Some((name, value)) = line.split_once('=')
-            && [
-                "DISPLAY",
-                "WAYLAND_DISPLAY",
-                "XAUTHORITY",
-                "DBUS_SESSION_BUS_ADDRESS",
-            ]
-            .contains(&name)
+    for (name, value) in systemd_envs() {
+        if [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XAUTHORITY",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ]
+        .contains(&name.as_str())
         {
             cmd.env(name, value);
         }
     }
     cmd
+}
+
+/// One variable of the desktop session's, as shared with systemd.
+#[cfg(target_os = "linux")]
+pub fn systemd_env(name: &str) -> Option<String> {
+    systemd_envs()
+        .into_iter()
+        .find_map(|(key, value)| (key == name).then_some(value))
+}
+
+/// The variables the desktop session has shared with systemd's user
+/// manager, none where there is no user systemd.
+fn systemd_envs() -> Vec<(String, String)> {
+    let Ok(out) = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            Some((name.to_owned(), value.to_owned()))
+        })
+        .collect()
 }

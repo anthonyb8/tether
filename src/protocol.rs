@@ -1,55 +1,207 @@
-//! The messages that cross the SSH connection between the server's relay and
-//! the laptop, one JSON object per line.
+//! The requests and answers that cross the link between the server's relay
+//! and the laptop, in either direction, and the hub's socket on the server.
 //!
-//! A server command sends the relay a [`Request`] over the relay's socket. The
-//! relay gives it an id and writes it to the laptop as an [`Envelope`]; the
-//! laptop answers with an [`Ack`] carrying the same id.
+//! A server command sends the hub a [`Request`] over the hub's socket, as one
+//! JSON line, and gets an [`Ack`] line back. The hub passes the request to the
+//! newest laptop's relay, which forwards it over the link ([`crate::link`])
+//! and passes the laptop's ack back.
+//!
+//! The link encodes them with postcard, which writes neither field names nor
+//! tags, so these types keep serde's default layout: no internal tags, no
+//! flattened or skipped fields, none of which postcard can read back. A field
+//! is added at the end, with [`crate::link::VERSION`] raised.
+
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::link::Stream;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
 pub enum Request {
     /// Open a URL in the laptop's tether browser.
     Open { url: String },
     /// Show a desktop notification on the laptop.
     Notify { text: String },
-    /// Who is connected; answered by the relay itself.
+    /// Who is connected; answered by the hub itself.
     Status,
+    /// Answered at once, so `bench` can time a round trip.
+    Ping,
+    /// The laptop's CPU time so far, to which the relay adds its own and the
+    /// bytes it has carried, and the hub its own CPU time, so `bench` can
+    /// measure them over a window.
+    Usage,
+    /// Something copied on a laptop: sent by that laptop to the hub, which
+    /// keeps the newest and sends it on to every other laptop. Shared, so
+    /// the hub sends one item to every laptop without a copy for each.
+    Clipboard { clip: Arc<Clip> },
+    /// The bytes of an image a laptop copied, sent to the hub when it
+    /// answers a [`Request::Clipboard`] with [`Ack::missing`].
+    Image { hash: Hash, data: Blob },
+    /// The bytes of an image the hub holds, which a laptop asks for only
+    /// when something there pastes it.
+    Fetch { hash: Hash },
+    /// A screenshot taken on a laptop, for the hub to save in
+    /// `~/Screenshots`, answered with [`Ack::missing`] when the hub does not
+    /// hold its bytes yet, as a clip's image is.
+    Screenshot { image: Image },
+    /// Asks the laptop for [`crate::bench::SAMPLE`] bytes on the bulk
+    /// stream, so `bench` can time a screenshot-sized transfer.
+    Sample,
 }
 
-/// A request on its way to the laptop.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Envelope {
-    pub id: u64,
-    #[serde(flatten)]
-    pub request: Request,
+/// A BLAKE3 hash, which names an image's bytes wherever they are kept.
+pub type Hash = [u8; 32];
+
+impl Request {
+    /// How long the side that sends it waits for the other's ack. A request
+    /// that moves more data, or that a person waits on less, can take longer
+    /// without holding up the rest.
+    pub fn timeout(&self) -> Duration {
+        match self {
+            // Launching a browser or a notifier is quick, and a caller such
+            // as `$BROWSER` falls back when it fails.
+            Request::Open { .. } | Request::Notify { .. } | Request::Usage | Request::Status => {
+                Duration::from_secs(2)
+            }
+            // A round trip's budget is 100 ms, so a second means the link is stuck.
+            Request::Ping => Duration::from_secs(1),
+            // Nobody waits on it, and a long text on a slow link takes a while.
+            Request::Clipboard { .. } => Duration::from_secs(30),
+            // Up to 64 MiB, which takes a minute at 1 MB/s.
+            Request::Image { .. } | Request::Fetch { .. } => Duration::from_secs(120),
+            // Its bytes are already on the server; saving them is quick.
+            Request::Screenshot { .. } => Duration::from_secs(10),
+            // Its budget is a second, but bench reports how long it took
+            // rather than that it did not answer.
+            Request::Sample => Duration::from_secs(10),
+        }
+    }
+
+    /// The stream it and its ack travel on, so a long copied text never
+    /// holds up a tab to open, nor an image a text.
+    pub fn stream(&self) -> Stream {
+        match self {
+            Request::Clipboard { .. } | Request::Screenshot { .. } => Stream::Clipboard,
+            Request::Image { .. } | Request::Fetch { .. } | Request::Sample => Stream::Bulk,
+            _ => Stream::Control,
+        }
+    }
+
+    /// Whether it is one of `bench`'s own requests, which the link leaves out
+    /// of the bytes it counts, so they do not count as the traffic they
+    /// measure.
+    pub fn is_bench(&self) -> bool {
+        matches!(self, Request::Ping | Request::Usage | Request::Sample)
+    }
 }
 
-/// The laptop's answer to an [`Envelope`], or the relay's to a [`Request`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// An item copied on one machine, on its way to the others.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clip {
+    /// The name of the machine it was copied on.
+    pub origin: String,
+    /// When it was copied, on a hybrid logical clock: milliseconds since the
+    /// Unix epoch, raised past every stamp the machine has seen, so a copy
+    /// made after another arrived beats it even when the clocks disagree.
+    pub stamp: u64,
+    /// Whether `data` is zstd-compressed.
+    pub packed: bool,
+    /// UTF-8 text, empty for an image copied without any.
+    pub data: Vec<u8>,
+    /// An image copied with it, by its header alone: its bytes cross only
+    /// to where it is pasted.
+    pub image: Option<Image>,
+}
+
+/// An image on the clipboard, as the machines that do not hold its bytes
+/// know it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Image {
+    pub hash: Hash,
+    /// The type it was copied as, such as `image/png`.
+    pub mime: String,
+    pub size: u64,
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Image")
+            .field("hash", &hex(&self.hash[..8]))
+            .field("mime", &self.mime)
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+/// An image's bytes, which `TETHER_DEBUG` shows only the size of.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blob(pub Vec<u8>);
+
+impl std::fmt::Debug for Blob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Blob({} B)", self.0.len())
+    }
+}
+
+/// Bytes as lowercase hex, as an image's hash names its file.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl Clip {
+    /// Which of two clips is newer: the later stamp, then, for two made in
+    /// the same millisecond, the origin, so every machine picks the same one.
+    pub fn key(&self) -> (u64, &str) {
+        (self.stamp, &self.origin)
+    }
+}
+
+/// Never the text itself, so `TETHER_DEBUG` does not put what was copied,
+/// perhaps a password a manager did not mark, in a log.
+impl std::fmt::Debug for Clip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Clip")
+            .field("origin", &self.origin)
+            .field("stamp", &self.stamp)
+            .field("packed", &self.packed)
+            .field("bytes", &self.data.len())
+            .field("image", &self.image)
+            .finish()
+    }
+}
+
+/// The answer to a [`Request`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ack {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<u64>,
     /// `None` when it worked, else a one-line reason.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// For a status request: the laptop's name and how many seconds it has
     /// been connected.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub laptop: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connected_secs: Option<u64>,
+    /// For a usage request: the CPU time `tether connect` on the laptop and
+    /// tether on the server (the relay and the hub) have each used, in
+    /// microseconds, and the bytes the relay has carried each way, leaving
+    /// out `bench`'s own.
+    pub laptop_cpu_us: Option<u64>,
+    pub relay_cpu_us: Option<u64>,
+    pub link_bytes: Option<u64>,
+    /// For a status request: why the link is off though the laptop is
+    /// connected, naming the side whose tether to upgrade.
+    pub upgrade: Option<String>,
+    /// For a clipboard or screenshot request: the hub holds no bytes for
+    /// its image, so the laptop sends them and the request again.
+    pub missing: bool,
+    /// For a fetch: the image's bytes; for a sample, the sample's.
+    pub image: Option<Blob>,
 }
 
 impl Ack {
     pub fn ok() -> Ack {
-        Ack {
-            id: None,
-            error: None,
-            laptop: None,
-            connected_secs: None,
-        }
+        Ack::default()
     }
 
     pub fn error(reason: impl Into<String>) -> Ack {

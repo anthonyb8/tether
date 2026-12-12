@@ -2,11 +2,13 @@
 
 use std::process::{Command, Stdio};
 
+use crate::bench;
 use crate::browser;
+use crate::clipboard::Clipboard;
 use crate::config::Settings;
-use crate::protocol::{Ack, Request, check_url};
+use crate::protocol::{Ack, Blob, Request, check_url};
 
-pub fn handle(request: Request, settings: &Settings) -> Ack {
+pub fn handle(request: Request, settings: &Settings, clipboard: &Clipboard) -> Ack {
     match request {
         Request::Open { url } => match check_url(&url) {
             Ok(()) => match browser::launch(settings, Some(&url)) {
@@ -19,7 +21,20 @@ pub fn handle(request: Request, settings: &Settings) -> Ack {
             Ok(()) => Ack::ok(),
             Err(reason) => Ack::error(reason),
         },
-        Request::Status => Ack::error("status is answered by the relay"),
+        Request::Status => Ack::error("status is answered by the hub"),
+        Request::Ping => Ack::ok(),
+        Request::Usage => Ack {
+            laptop_cpu_us: bench::cpu_us(),
+            ..Ack::ok()
+        },
+        Request::Clipboard { clip } => clipboard.receive(&clip),
+        Request::Image { .. } | Request::Fetch { .. } | Request::Screenshot { .. } => {
+            Ack::error("images are kept by the server, not the laptop")
+        }
+        Request::Sample => Ack {
+            image: Some(Blob(bench::sample())),
+            ..Ack::ok()
+        },
     }
 }
 

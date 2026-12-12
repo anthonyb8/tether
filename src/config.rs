@@ -1,4 +1,5 @@
-//! Where the laptop connects: the server's SSH host and the local SOCKS port.
+//! Where the laptop connects: the server's SSH host and the local SOCKS port,
+//! and which browser and screenshot folder it uses.
 //!
 //! Each setting comes from, in order: the command line, the environment
 //! (`TETHER_HOST`, `TETHER_PORT`), `~/.config/tether/config.toml`, then a
@@ -19,13 +20,17 @@ pub struct File {
     pub host: Option<String>,
     pub port: Option<u16>,
     pub browser: Option<String>,
+    pub screenshots: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub host: String,
     pub port: u16,
     pub browser: Option<String>,
+    /// The folder screenshots are saved in, `None` for the desktop's own
+    /// ([`crate::screenshots::folder`]).
+    pub screenshots: Option<PathBuf>,
 }
 
 impl Settings {
@@ -52,10 +57,17 @@ impl Settings {
             .or_else(|| env("TETHER_HOST").filter(|v| !v.is_empty()))
             .or(file.host)
             .unwrap_or_else(|| DEFAULT_HOST.to_owned());
+        // `~/` as a shell reads it, since that is how a path is written in
+        // a config file; HOME is set wherever tether runs.
+        let screenshots = file.screenshots.map(|dir| match dir.strip_prefix("~/") {
+            Some(rest) => PathBuf::from(env("HOME").unwrap_or_default()).join(rest),
+            None => PathBuf::from(dir),
+        });
         Ok(Settings {
             host,
             port,
             browser: file.browser,
+            screenshots,
         })
     }
 }
@@ -68,6 +80,17 @@ pub fn dir() -> Result<PathBuf> {
     }
     let home = std::env::var_os("HOME").context("HOME is not set")?;
     Ok(PathBuf::from(home).join(".config/tether"))
+}
+
+/// tether's cache directory: `$XDG_CACHE_HOME/tether`, else
+/// `~/.cache/tether`, for what may be lost but is worth keeping across
+/// logins.
+pub fn cache_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(dir).join("tether"));
+    }
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".cache/tether"))
 }
 
 /// Where tether keeps its socket and state for this login:
@@ -122,7 +145,7 @@ mod tests {
         let file = || File {
             host: Some("file-host".into()),
             port: Some(2000),
-            browser: None,
+            ..File::default()
         };
         let vars = [("TETHER_HOST", "env-host"), ("TETHER_PORT", "3000")];
 
@@ -134,6 +157,19 @@ mod tests {
 
         let s = Settings::resolve(None, env(&[]), file()).unwrap();
         assert_eq!((s.host.as_str(), s.port), ("file-host", 2000));
+    }
+
+    #[test]
+    fn a_screenshot_folder_under_home_is_written_with_a_tilde() {
+        let file = File {
+            screenshots: Some("~/Pictures/Shots".into()),
+            ..File::default()
+        };
+        let s = Settings::resolve(None, env(&[("HOME", "/home/me")]), file).unwrap();
+        assert_eq!(
+            s.screenshots,
+            Some(PathBuf::from("/home/me/Pictures/Shots"))
+        );
     }
 
     #[test]

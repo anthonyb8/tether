@@ -1,23 +1,39 @@
+mod bench;
 mod browser;
 mod cli;
+mod clipboard;
 mod config;
 mod connect;
+mod hub;
+mod images;
+#[cfg(target_os = "linux")]
+mod inotify;
 mod laptop;
+mod link;
 mod protocol;
 mod relay;
+mod screenshots;
 mod service;
 mod share;
 mod spawn;
+mod standin;
 mod state;
 mod tailscale;
+#[cfg(target_os = "linux")]
+mod wayland;
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser;
 
-use cli::{Cli, Command};
+use cli::{Cli, ClipboardAction, Command};
 
 fn main() -> ExitCode {
+    // Run as wl-paste, wl-copy or xclip, through a link the relay made.
+    if let Some(tool) = standin::called_as() {
+        return standin::run(tool);
+    }
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Share { port, public } => share::share(port, public),
@@ -32,10 +48,17 @@ fn main() -> ExitCode {
         } => connect::connect(host),
         Command::Connect { host, .. } => service::start(host),
         Command::Relay { from } => relay::relay(from),
+        Command::Hub => hub::hub(),
         Command::Open { url } => relay::open(url),
         Command::Status => relay::status(),
+        Command::Bench { window } => bench::bench(Duration::from_secs(window)),
         Command::Browser { host } => browser::browser(host),
         Command::Notify { text } => relay::notify(text.join(" ")),
+        Command::Clipboard { action } => match action {
+            ClipboardAction::Pause => clipboard::pause(),
+            ClipboardAction::Resume => clipboard::resume(),
+            ClipboardAction::Status => clipboard::status(),
+        },
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

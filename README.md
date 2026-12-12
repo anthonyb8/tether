@@ -54,6 +54,7 @@ Each setting comes from the command line, then the environment, then `~/.config/
 | SSH host of the server | `TETHER_HOST` | `host` | `server` |
 | Local SOCKS port | `TETHER_PORT` | `port` | `1080` |
 | Browser, a command or path | | `browser` | the first Chromium-family browser found, else Firefox |
+| Screenshot folder to send from, Linux only | | `screenshots` | Spectacle's, `Screenshots` in the pictures folder `~/.config/user-dirs.dirs` names, else `~/Pictures/Screenshots` |
 
 ## Open tabs on the laptop from the server
 
@@ -62,13 +63,70 @@ While a laptop is connected, on the server:
 ```sh
 tether open http://localhost:5173   # opens a tab on the laptop; exits 1 with a reason if it cannot
 tether notify "tests passed"         # a desktop notification on the laptop, same exit codes as open
-tether status                       # connected: <laptop>, for 2h 5m; exits 1 if no laptop is connected
+tether status                       # connected: <laptop>, for 2h 5m, a line per laptop; exits 1 if none is connected
+tether bench                        # measures the link against tether's budgets; exits 1 if one fails
 ```
 
 Notifications use `notify-send` on Linux (from libnotify) and `osascript` on macOS.
 `open` takes only http and https URLs and waits up to 2 seconds for the laptop to confirm, so it works as `BROWSER="tether open"` and a caller can fall back when it exits 1 with `tether: no browser connected`.
 `connect` runs `tether relay` on the server over the same SSH connection, so the server needs tether installed too; without it, `connect` keeps the proxy and says so.
-When several laptops connect, the most recent gets the tabs, and the one before takes over again when it leaves.
+The laptop and the server talk over that connection in binary frames, either side can start a request, and small messages such as a tab to open go ahead of large transfers.
+Both sides need the same release of tether: when one is older, `connect` keeps the proxy, tabs, notifications and the clipboard stay off, and `tether status` on either side names the one to upgrade.
+Set `TETHER_DEBUG=1` before `tether connect --foreground` to print every frame the laptop sends and receives to stderr.
+Several laptops can be connected at once, and `tether status` lists each, the most recent first.
+The most recent gets the tabs and notifications, and the one before takes over again when it leaves.
+On the server one `tether hub` serves every connected laptop: the first laptop's relay starts it as a systemd user service started by its socket (`tether-hub.socket` and `tether-hub.service` in `~/.config/systemd/user`), or as a plain process where there is no user systemd, and it exits a moment after the last laptop leaves.
+`bench` takes about 10 seconds, or `--window <secs>` plus a moment, and prints one line per budget with what it measured for the most recent laptop: the round trip to it (median under 100 ms), idle CPU of `tether connect` on the laptop and of tether on the server, the hub and that laptop's relay together (each under 0.5%), tether's own messages on the idle link (under 1024 B a minute; ssh's keepalives are not counted), and how long 1 MB takes to cross from that laptop to the server on the link, as a screenshot's bytes do (under 1 s); it times that transfer alone, not noticing the file, reading it or saving it on the server.
+
+## Share the clipboard
+
+Text and images copied on one connected machine paste on every other, and on the server, with nothing to run:
+
+```sh
+tether clipboard pause    # copies stay on this machine, and others' stay off it
+tether clipboard resume   # shares the clipboard again
+tether clipboard status   # shared, paused, or off and why
+```
+
+`tether connect` watches the clipboard through the Wayland data-control protocol, which KDE Plasma and wlroots desktops such as sway offer, and sends each copy to the server.
+The server's `tether hub` keeps the newest copy and sends it to every other connected machine, which puts it on its own clipboard.
+A machine that connects gets the newest copy too.
+When two machines copy at once, the later copy wins on every machine, and a copy that arrives is never sent back.
+A copy a password manager marks secret, as KeePassXC does, never leaves the machine it was copied on.
+Text over 1 KB is compressed on the way.
+A pause lasts until `tether clipboard resume` or the end of the login.
+The clipboard is watched only on Linux with Wayland: on macOS, and under X11, it stays off.
+On a Wayland desktop without data-control, such as GNOME, it stays off too, and `status` says so; restart `tether connect` after switching to a desktop that has it.
+A `tether connect` started before the desktop waits for it, and shares the clipboard once it is up.
+
+An image, such as a screenshot copied to the clipboard, goes to the server as soon as it is copied, since that is where it is pasted.
+Every other machine is told only that there is one, and fetches it from the server when something there pastes it.
+Images are known by a BLAKE3 hash of their bytes, so one copied twice, or pasted twice, crosses once.
+The server keeps up to 256 MB of them in `~/.cache/tether/images`, and each machine up to 64 MB in `tether-images` in its runtime directory, which goes at logout; each drops the least recently used first.
+An image over 64 MiB is not shared, and `tether connect`'s log says so.
+
+The server has no display, so nothing there could read a clipboard: tether answers there for `wl-paste`, `wl-copy` and `xclip` instead.
+A program on the server that pastes through them, such as Claude Code on Ctrl+V, gets the shared clipboard, and one that copies through them, as `echo hi | wl-copy` does, puts it on every connected machine.
+They are links to tether, which `tether relay` adds next to tether when a laptop connects, as `~/.local/bin/wl-paste` and the like, when that directory is on PATH; it never replaces a file already there, and the links work only where that directory comes before the real tools on PATH.
+`tether status` on the server ends with a line saying where they are, or why a paste there misses them: the directory is not on PATH or not writable, a real tool comes first on PATH, or a file of that name is already there.
+When `WAYLAND_DISPLAY` names a live display, the `wl-paste` and `wl-copy` links run the real tools instead, the next of that name on PATH, and `xclip` does the same when `DISPLAY` does, so a desktop on the server keeps its own clipboard.
+`xclip` answers only for `-selection clipboard`, not the primary selection.
+With no machine connected, they exit 1 at once, saying so.
+`wl-paste --type image` pastes the image whatever its type, as `wl-paste` does.
+
+## Send screenshots to the server
+
+A screenshot saved on a connected machine is on the server within a second, as `~/Screenshots/latest.png`, and on the shared clipboard, so Ctrl+V there pastes it.
+`tether connect` watches the folder screenshots are saved in, Spectacle's `~/Pictures/Screenshots` unless `screenshots` in `~/.config/tether/config.toml` names another, such as `screenshots = "~/Pictures/Shots"`.
+It sends each PNG, JPEG or WebP image once whoever wrote it has closed it, so a file still being written never crosses, and leaves anything else in the folder alone.
+A folder that does not exist yet is watched for, and used once it is made.
+The server saves each as `~/Screenshots/<time>-<machine>.png`, such as `2026-12-11_14-03-27-laptop.png`, keeping a JPEG's or WebP's own extension.
+`latest.png` is a link to the newest, moved into place whole, so it never names half a screenshot; after a JPEG it is `latest.jpg` instead, so its name never lies about its type.
+Screenshots tether saved over 30 days ago are removed as each new one arrives; nothing else in `~/Screenshots` is touched.
+A screenshot's bytes cross as a copied image's do, by hash, so one Spectacle both copies and saves crosses once.
+While `tether clipboard pause` is in effect, screenshots are still saved on the server, but not put on the clipboard.
+A screenshot over 64 MiB is not sent, and `tether connect`'s log says so; one taken while not connected stays on the machine.
+Screenshots are sent only from Linux for now: on macOS the folder is not watched.
 
 ## Share a port with your phone
 

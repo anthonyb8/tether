@@ -6,12 +6,21 @@ description = "Your laptop and phone, tethered to the box your code runs on"
 
 [dependencies]
 anyhow = "1.0.104"
+# Pure Rust, so no C or assembly has to build for every release target.
+blake3 = { version = "1.8.9", default-features = false, features = ["std", "pure"] }
 clap = { version = "4.6.7", features = ["derive"] }
 libc = "0.2.190"
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 qrcode = { version = "0.14.1", default-features = false }
-serde = { version = "1.0.229", features = ["derive"] }
+ruzstd = "0.9.1"
+serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.151"
 toml = { version = "1.1.6", default-features = false, features = ["parse", "serde"] }
 
 [profile.release]
 strip = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3.12", default-features = false, features = ["client"] }

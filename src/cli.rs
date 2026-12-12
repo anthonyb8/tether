@@ -50,6 +50,8 @@ pub enum Command {
         #[arg(long, default_value = "laptop")]
         from: String,
     },
+    /// Serve every connected laptop from one process on the server (started by relay)
+    Hub,
     /// Open a URL in the connected laptop's browser
     Open {
         /// An http or https URL, such as http://localhost:5173
@@ -63,11 +65,32 @@ pub enum Command {
     },
     /// Show whether a laptop is connected, from where and since when
     Status,
+    /// Measure the link to the connected laptop against tether's performance budgets
+    Bench {
+        /// Seconds to measure idle use over; longer gives steadier numbers
+        #[arg(long, default_value_t = 10)]
+        window: u64,
+    },
     /// Open a browser on the laptop whose localhost is the server's
     Browser {
         /// The server's SSH host (default: TETHER_HOST, the config file, else "server")
         host: Option<String>,
     },
+    /// Pause, resume or check sharing this machine's clipboard with the others
+    Clipboard {
+        #[command(subcommand)]
+        action: ClipboardAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ClipboardAction {
+    /// Keep copies on this machine, and others' off it, until resume
+    Pause,
+    /// Share the clipboard again
+    Resume,
+    /// Say whether the clipboard is shared, paused or off, and why
+    Status,
 }
 
 /// A TCP port to share: 1 to 65535.
