@@ -478,7 +478,9 @@ mod tests {
         let serving = Arc::clone(&server);
         thread::spawn(move || serving.serve(on_server, |_| Ack::ok()));
 
-        let text = "x".repeat(20 << 20);
+        // Large enough to still be crossing when the small message is sent, small
+        // enough to finish through the slow reader on a slow macOS runner.
+        let text = "x".repeat(4 << 20);
         let large = Message::Request {
             id: 1_000,
             request: Request::Notify { text: text.clone() },
