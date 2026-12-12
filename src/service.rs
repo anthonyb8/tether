@@ -128,7 +128,7 @@ fn running() -> bool {
     status.is_ok_and(|out| out.status.success())
 }
 
-fn systemctl(args: &[&str]) -> Result<()> {
+pub fn systemctl(args: &[&str]) -> Result<()> {
     run("systemctl", &[&["--user"], args].concat())
 }
 
@@ -171,11 +171,16 @@ fn file() -> Result<PathBuf> {
     if cfg!(target_os = "macos") {
         return Ok(home()?.join(format!("Library/LaunchAgents/{LABEL}.plist")));
     }
+    Ok(systemd_user_dir()?.join(UNIT))
+}
+
+/// Where this user's own systemd units go.
+pub fn systemd_user_dir() -> Result<PathBuf> {
     let config = match std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => home()?.join(".config"),
     };
-    Ok(config.join("systemd/user").join(UNIT))
+    Ok(config.join("systemd/user"))
 }
 
 /// Where a background connect's messages go on macOS. On Linux they go to the

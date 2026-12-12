@@ -3,6 +3,7 @@ mod browser;
 mod cli;
 mod config;
 mod connect;
+mod hub;
 mod laptop;
 mod link;
 mod protocol;
@@ -35,6 +36,7 @@ fn main() -> ExitCode {
         } => connect::connect(host),
         Command::Connect { host, .. } => service::start(host),
         Command::Relay { from } => relay::relay(from),
+        Command::Hub => hub::hub(),
         Command::Open { url } => relay::open(url),
         Command::Status => relay::status(),
         Command::Bench { window } => bench::bench(Duration::from_secs(window)),

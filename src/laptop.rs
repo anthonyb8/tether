@@ -20,7 +20,7 @@ pub fn handle(request: Request, settings: &Settings) -> Ack {
             Ok(()) => Ack::ok(),
             Err(reason) => Ack::error(reason),
         },
-        Request::Status => Ack::error("status is answered by the relay"),
+        Request::Status => Ack::error("status is answered by the hub"),
         Request::Ping => Ack::ok(),
         Request::Usage => Ack {
             laptop_cpu_us: bench::cpu_us(),

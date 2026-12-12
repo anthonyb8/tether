@@ -88,7 +88,8 @@ struct Line {
     ok: bool,
 }
 
-/// What the laptop and the relay have used so far.
+/// What the laptop and tether on the server, the hub and the laptop's relay,
+/// have used so far.
 struct Usage {
     laptop_cpu_us: u64,
     relay_cpu_us: u64,
@@ -107,7 +108,8 @@ fn usage() -> Result<Usage> {
     }
 }
 
-/// Asks the relay, failing when no laptop is connected or the request failed.
+/// Asks the newest laptop, failing when none is connected or the request
+/// failed.
 fn ask(request: &Request) -> Result<Ack> {
     match relay::ask(request)? {
         None => bail!("no laptop connected"),

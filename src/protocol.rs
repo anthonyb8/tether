@@ -1,10 +1,10 @@
 //! The requests and answers that cross the link between the server's relay
-//! and the laptop, in either direction, and the relay's socket on the server.
+//! and the laptop, in either direction, and the hub's socket on the server.
 //!
-//! A server command sends the relay a [`Request`] over the relay's socket, as
-//! one JSON line, and gets one [`Ack`] line back. The relay forwards the
-//! request to the laptop over the link ([`crate::link`]) and passes the
-//! laptop's ack back.
+//! A server command sends the hub a [`Request`] over the hub's socket, as one
+//! JSON line, and gets an [`Ack`] line back. The hub passes the request to the
+//! newest laptop's relay, which forwards it over the link ([`crate::link`])
+//! and passes the laptop's ack back.
 //!
 //! The link encodes them with postcard, which writes neither field names nor
 //! tags, so these types keep serde's default layout: no internal tags, no
@@ -22,12 +22,13 @@ pub enum Request {
     Open { url: String },
     /// Show a desktop notification on the laptop.
     Notify { text: String },
-    /// Who is connected; answered by the relay itself.
+    /// Who is connected; answered by the hub itself.
     Status,
     /// Answered at once, so `bench` can time a round trip.
     Ping,
     /// The laptop's CPU time so far, to which the relay adds its own and the
-    /// bytes it has carried, so `bench` can measure them over a window.
+    /// bytes it has carried, and the hub its own CPU time, so `bench` can
+    /// measure them over a window.
     Usage,
 }
 
@@ -65,8 +66,9 @@ pub struct Ack {
     pub laptop: Option<String>,
     pub connected_secs: Option<u64>,
     /// For a usage request: the CPU time `tether connect` on the laptop and
-    /// the relay have each used, in microseconds, and the bytes the relay has
-    /// carried each way, leaving out `bench`'s own.
+    /// tether on the server (the relay and the hub) have each used, in
+    /// microseconds, and the bytes the relay has carried each way, leaving
+    /// out `bench`'s own.
     pub laptop_cpu_us: Option<u64>,
     pub relay_cpu_us: Option<u64>,
     pub link_bytes: Option<u64>,

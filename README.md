@@ -62,7 +62,7 @@ While a laptop is connected, on the server:
 ```sh
 tether open http://localhost:5173   # opens a tab on the laptop; exits 1 with a reason if it cannot
 tether notify "tests passed"         # a desktop notification on the laptop, same exit codes as open
-tether status                       # connected: <laptop>, for 2h 5m; exits 1 if no laptop is connected
+tether status                       # connected: <laptop>, for 2h 5m, a line per laptop; exits 1 if none is connected
 tether bench                        # measures the link against tether's budgets; exits 1 if one fails
 ```
 
@@ -72,8 +72,10 @@ Notifications use `notify-send` on Linux (from libnotify) and `osascript` on mac
 The laptop and the server talk over that connection in binary frames, either side can start a request, and small messages such as a tab to open go ahead of large transfers.
 Both sides need the same release of tether: when one is older, `connect` keeps the proxy, tabs and notifications stay off, and `tether status` on either side names the one to upgrade.
 Set `TETHER_DEBUG=1` before `tether connect --foreground` to print every frame the laptop sends and receives to stderr.
-When several laptops connect, the most recent gets the tabs, and the one before takes over again when it leaves.
-`bench` takes about 10 seconds, or `--window <secs>` plus a moment, and prints one line per budget with what it measured: the round trip to the laptop (median under 100 ms), idle CPU of `tether connect` on the laptop and of the relay on the server (each under 0.5%), and tether's own messages on the idle link (under 1024 B a minute; ssh's keepalives are not counted).
+Several laptops can be connected at once, and `tether status` lists each, the most recent first.
+The most recent gets the tabs and notifications, and the one before takes over again when it leaves.
+On the server one `tether hub` serves every connected laptop: the first laptop's relay starts it as a systemd user service started by its socket (`tether-hub.socket` and `tether-hub.service` in `~/.config/systemd/user`), or as a plain process where there is no user systemd, and it exits a moment after the last laptop leaves.
+`bench` takes about 10 seconds, or `--window <secs>` plus a moment, and prints one line per budget with what it measured for the most recent laptop: the round trip to it (median under 100 ms), idle CPU of `tether connect` on the laptop and of tether on the server, the hub and that laptop's relay together (each under 0.5%), and tether's own messages on the idle link (under 1024 B a minute; ssh's keepalives are not counted).
 
 ## Share a port with your phone
 

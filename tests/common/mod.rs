@@ -5,9 +5,12 @@
 #![allow(dead_code)] // each test binary uses its own part of this
 
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub struct Sandbox {
     pub dir: PathBuf,
@@ -51,7 +54,15 @@ impl Sandbox {
             self.dir.join("bin").display(),
             std::env::var("PATH").unwrap()
         );
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tether"));
+        // A tether installed into the sandbox, as an upgrade test does, runs
+        // in place of the one cargo built.
+        let installed = self.dir.join("bin/tether");
+        let exe = if installed.exists() {
+            installed
+        } else {
+            PathBuf::from(env!("CARGO_BIN_EXE_tether"))
+        };
+        let mut cmd = Command::new(exe);
         // The runtime directory too: without one, tether falls back to
         // /run/user/<uid>, where the real relay's socket and the real
         // connect's state live.
@@ -65,13 +76,69 @@ impl Sandbox {
         cmd
     }
 
+    /// Installs tether at `bin/tether` in the sandbox, replacing the one
+    /// there as an upgrade does: a new file moved into its place.
+    ///
+    /// Returns once the new file can be run. A process another test forks
+    /// while the copy is open for writing holds that open until it execs,
+    /// and until then running the file fails with "text file busy".
+    pub fn install_tether(&self) {
+        let new = self.dir.join("bin/tether.new");
+        fs::copy(env!("CARGO_BIN_EXE_tether"), &new).unwrap();
+        fs::rename(&new, self.dir.join("bin/tether")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.tether(&["--version"]).output() {
+                Err(err) if err.kind() == ErrorKind::ExecutableFileBusy => {
+                    assert!(Instant::now() < deadline, "{err}");
+                    thread::sleep(Duration::from_millis(20));
+                }
+                result => {
+                    assert!(result.unwrap().status.success());
+                    return;
+                }
+            }
+        }
+    }
+
     pub fn run(&self, args: &[&str]) -> Output {
         self.tether(args).output().unwrap()
     }
 }
 
+#[cfg(target_os = "linux")]
+impl Sandbox {
+    /// Every process still running with this sandbox's runtime directory,
+    /// such as a hub a relay started, which the test never held a handle to.
+    /// Found through /proc, so only on Linux: a test that counts on it is
+    /// Linux-only rather than passing on an empty list elsewhere.
+    pub fn processes(&self) -> Vec<i32> {
+        let marker = format!("XDG_RUNTIME_DIR={}", self.dir.join("run").display());
+        fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|pid| {
+                fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
+                    environ
+                        .split(|&b| b == 0)
+                        .any(|var| var == marker.as_bytes())
+                })
+            })
+            .collect()
+    }
+}
+
 impl Drop for Sandbox {
+    /// Kills what the test left running, even when it failed part way.
+    /// Elsewhere a hub still exits on its own shortly after its relays, which
+    /// each test's handles kill, have gone.
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        for pid in self.processes() {
+            // SAFETY: kill only sends a signal.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
         let _ = fs::remove_dir_all(&self.dir);
     }
 }

@@ -50,6 +50,8 @@ pub enum Command {
         #[arg(long, default_value = "laptop")]
         from: String,
     },
+    /// Serve every connected laptop from one process on the server (started by relay)
+    Hub,
     /// Open a URL in the connected laptop's browser
     Open {
         /// An http or https URL, such as http://localhost:5173

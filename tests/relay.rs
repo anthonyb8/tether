@@ -1,6 +1,6 @@
 //! The server half, run as connect runs it: `tether relay` with the test
-//! standing in for the laptop on its stdin and stdout, and `open` and
-//! `status` run against it as an agent on the server would.
+//! standing in for the laptop on its stdin and stdout, the hub it starts,
+//! and `open` and `status` run against them as an agent on the server would.
 
 mod common;
 
@@ -15,10 +15,13 @@ use common::{Sandbox, stderr, stdout};
 
 struct Laptop {
     relay: Child,
-    to_relay: ChildStdin,
+    /// `None` once the laptop has disconnected.
+    to_relay: Option<ChildStdin>,
     /// Each request the relay forwards, with its id, read on a thread so a
     /// request that never arrives fails the test rather than hanging it.
     from_relay: Receiver<(u64, Request)>,
+    /// Each ack to a request this laptop sent, with its id.
+    acks: Receiver<(u64, Ack)>,
 }
 
 impl Laptop {
@@ -39,16 +42,19 @@ impl Laptop {
             writeln!(to_relay, "{hello}").unwrap();
         }
         let (requests, from_relay) = mpsc::channel();
+        let (answers, acks) = mpsc::channel();
         thread::spawn(move || {
             while let Some(message) = wire::read(&mut stdout) {
-                if let Message::Request { id, request } = message {
-                    let _ = requests.send((id, request));
-                }
+                let _ = match message {
+                    Message::Request { id, request } => requests.send((id, request)).is_ok(),
+                    Message::Ack { id, ack } => answers.send((id, ack)).is_ok(),
+                };
             }
         });
         Laptop {
-            to_relay,
+            to_relay: Some(to_relay),
             from_relay,
+            acks,
             relay,
         }
     }
@@ -71,15 +77,40 @@ impl Laptop {
     }
 
     fn ack(&mut self, id: u64, ack: Ack) {
+        self.send(&Message::Ack { id, ack });
+    }
+
+    /// Sends the server a request, as the laptop would, and returns its ack.
+    fn request(&mut self, id: u64, request: Request) -> Ack {
+        self.send(&Message::Request { id, request });
+        let (acked, ack) = self
+            .acks
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the server did not answer this laptop");
+        assert_eq!(acked, id);
+        ack
+    }
+
+    fn send(&mut self, message: &Message) {
         self.to_relay
-            .write_all(&wire::frame(&Message::Ack { id, ack }))
+            .as_mut()
+            .unwrap()
+            .write_all(&wire::frame(message))
             .unwrap();
     }
 
     /// The laptop going away closes the relay's stdin.
     fn disconnect(mut self) {
-        drop(self.to_relay);
+        drop(self.to_relay.take());
         self.relay.wait().unwrap();
+    }
+}
+
+impl Drop for Laptop {
+    /// Stops the relay even when the test failed before disconnecting it.
+    fn drop(&mut self) {
+        let _ = self.relay.kill();
+        let _ = self.relay.wait();
     }
 }
 
@@ -90,9 +121,13 @@ fn failed(reason: &str) -> Ack {
     }
 }
 
+/// A sandbox whose systemctl fails, as where there is no user systemd, so
+/// the relay starts the hub as a process of its own and never reaches the
+/// real systemd.
 fn sandbox(test: &str) -> Sandbox {
     let sandbox = Sandbox::new(test);
     std::fs::create_dir_all(sandbox.dir.join("run")).unwrap();
+    sandbox.fake("systemctl", "exit 1");
     sandbox
 }
 
@@ -213,6 +248,84 @@ fn the_newest_laptop_gets_the_tabs_and_the_older_one_takes_over_when_it_leaves()
     open_on(&sandbox, &mut older, "http://localhost:3000/");
     older.disconnect();
     wait_for(|| run(&sandbox, &["status"]).status.code() == Some(1));
+}
+
+#[test]
+fn two_laptops_stay_connected_at_once_and_status_lists_both() {
+    let sandbox = sandbox("relay-two");
+    let mut older = Laptop::connect(&sandbox, "linux-laptop");
+    let mut newer = Laptop::connect(&sandbox, "mac");
+
+    let out = run(&sandbox, &["status"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    let lines: Vec<&str> = report.lines().collect();
+    assert_eq!(lines.len(), 2, "{report}");
+    assert!(lines[0].starts_with("connected: mac, for "), "{report}");
+    assert!(
+        lines[1].starts_with("connected: linux-laptop, for "),
+        "{report}"
+    );
+    // Each reaches the server while the other is connected.
+    assert_eq!(older.request(1, Request::Ping), Ack::default());
+    assert_eq!(newer.request(1, Request::Ping), Ack::default());
+    older.disconnect();
+    newer.disconnect();
+}
+
+// Linux-only, as Sandbox::processes is.
+#[cfg(target_os = "linux")]
+#[test]
+fn once_every_laptop_has_left_no_tether_is_left_running() {
+    let sandbox = sandbox("relay-hub-exits");
+    let older = Laptop::connect(&sandbox, "linux-laptop");
+    let newer = Laptop::connect(&sandbox, "mac");
+    // Two relays and the hub they share.
+    assert_eq!(sandbox.processes().len(), 3, "{:?}", sandbox.processes());
+
+    newer.disconnect();
+    older.disconnect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sandbox.processes().is_empty() {
+        assert!(Instant::now() < deadline, "the hub is still running");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+// macOS has no systemd, so there the relay never tries it.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn the_relay_starts_the_hub_through_systemds_socket_when_it_can() {
+    let sandbox = sandbox("relay-hub-systemd");
+    let exe = std::fs::canonicalize(env!("CARGO_BIN_EXE_tether")).unwrap();
+    // Starting the socket starts the hub, as its first connection would.
+    sandbox.fake(
+        "systemctl",
+        &format!(
+            r#"case "$*" in *"start tether-hub.socket"*) '{}' hub </dev/null >/dev/null 2>&1 & ;; esac"#,
+            exe.display()
+        ),
+    );
+    let first = Laptop::connect(&sandbox, "linux-laptop");
+    // A later relay finds the hub running.
+    let second = Laptop::connect(&sandbox, "mac");
+    assert_eq!(
+        sandbox.calls("systemctl"),
+        "--user daemon-reload\n--user start tether-hub.socket\n"
+    );
+
+    let units = sandbox.dir.join(".config/systemd/user");
+    let socket = std::fs::read_to_string(units.join("tether-hub.socket")).unwrap();
+    let listen = format!(
+        "\nListenStream={}\n",
+        sandbox.dir.join("run/tether.sock").display()
+    );
+    assert!(socket.contains(&listen), "{socket}");
+    let service = std::fs::read_to_string(units.join("tether-hub.service")).unwrap();
+    let exec = format!("\nExecStart=\"{}\" hub\n", exe.display());
+    assert!(service.contains(&exec), "{service}");
+    second.disconnect();
+    first.disconnect();
 }
 
 /// Runs `open` on the server and checks `laptop` is the one it reached.
@@ -390,5 +503,36 @@ fn a_laptop_with_a_newer_tether_keeps_its_relay_and_status_names_the_server() {
         "relay-new-laptop",
         Some(r#"{"type":"hello","version":3}"#),
         "this server",
+    );
+}
+
+/// The pid of the sandbox's hub, if one is running.
+#[cfg(target_os = "linux")]
+fn hub_pid(sandbox: &Sandbox) -> Option<i32> {
+    sandbox.processes().into_iter().find(|pid| {
+        std::fs::read(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|cmdline| cmdline.split(|&b| b == 0).any(|arg| arg == b"hub"))
+    })
+}
+
+// Linux-only, as Sandbox::processes is.
+#[cfg(target_os = "linux")]
+#[test]
+fn after_an_upgrade_the_next_laptop_to_connect_moves_every_laptop_to_the_new_hub() {
+    let sandbox = sandbox("relay-upgrade");
+    sandbox.install_tether();
+    let _mac = Laptop::connect(&sandbox, "mac");
+    let old_hub = hub_pid(&sandbox).expect("no hub running");
+
+    sandbox.install_tether();
+    let _linux = Laptop::connect(&sandbox, "linux-laptop");
+    wait_for(|| {
+        let status = status(&sandbox);
+        status.contains("mac") && status.contains("linux-laptop")
+    });
+    let new_hub = hub_pid(&sandbox).expect("no hub running");
+    assert_ne!(
+        new_hub, old_hub,
+        "the hub from before the upgrade still runs"
     );
 }

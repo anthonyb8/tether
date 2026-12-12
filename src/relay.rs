@@ -1,48 +1,28 @@
 //! The server half: `relay`, which the laptop's `connect` runs over SSH, and
 //! the commands (`open`, `status`) that reach the laptop through it.
 //!
-//! The relay owns a Unix socket only this user can open. Each connection to
-//! it carries one [`Request`] line and gets one [`Ack`] line back. The relay
-//! answers a status request itself and forwards the rest to the laptop over
-//! the link on its stdin and stdout.
+//! Each relay joins the hub ([`crate::hub`]), which serves every connected
+//! laptop at once. The relay bridges the two links: the hub's requests go to
+//! its laptop over the link on its stdin and stdout, and the laptop's go to
+//! the hub.
 
-use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::config;
-use crate::link::{self, Failed, Link};
+use crate::hub;
+use crate::link::{self, Link};
 use crate::protocol::{Ack, Request, check_url};
 
-/// How often a replaced relay checks whether the socket is free to take back.
-const RECLAIM_EVERY: Duration = Duration::from_secs(1);
-/// How long a command and the relay wait on each other, beyond what the
-/// laptop has to answer.
-const RELAY_MARGIN: Duration = Duration::from_secs(1);
-
-/// `tether.sock` in tether's runtime directory.
-pub fn socket_path() -> Result<PathBuf> {
-    Ok(config::runtime_dir()?.join("tether.sock"))
-}
+/// How long a relay waits before joining the hub again after losing it.
+const REJOIN_AFTER: Duration = Duration::from_secs(1);
 
 /// Runs the relay until the laptop disconnects, which closes stdin.
 pub fn relay(laptop: String) -> Result<()> {
-    let path = socket_path()?;
-    let dir = path.parent().context("socket path has no directory")?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .with_context(|| format!("could not create {}", dir.display()))?;
-
+    let since = Instant::now();
     let mut stdout = io::stdout();
     writeln!(stdout, "{}", link::hello())?;
     stdout.flush()?;
@@ -54,7 +34,7 @@ pub fn relay(laptop: String) -> Result<()> {
         let version = link::read_hello(&mut stdin);
         let _ = hellos.send((version, stdin));
     });
-    let (link, upgrade, stdin) = match hello.recv_timeout(link::HELLO_TIMEOUT) {
+    let (to_laptop, upgrade, stdin) = match hello.recv_timeout(link::HELLO_TIMEOUT) {
         Ok((Ok(Some(link::VERSION)), stdin)) => {
             (Some(Link::start("relay", stdout)), None, Some(stdin))
         }
@@ -73,43 +53,25 @@ pub fn relay(laptop: String) -> Result<()> {
         ),
     };
 
-    // A newer relay replaces an older one, so the laptop that connected last
-    // gets the tabs. The older relay keeps running for its laptop's proxy and
-    // takes the socket back once the newer one has gone.
-    let relay = Arc::new(Relay {
-        laptop,
-        since: Instant::now(),
-        link,
-        upgrade,
-        socket: path.clone(),
-        inode: AtomicU64::new(0),
-    });
-    // An older relay can take the path back between our removing and
-    // binding it, so take it again.
-    let mut bound = Ok(());
-    for _ in 0..3 {
-        let _ = fs::remove_file(&path);
-        bound = relay.listen();
-        if bound.is_ok() {
-            break;
-        }
+    // A laptop whose tether cannot talk to this one still joins, so status
+    // names it and the side to upgrade.
+    let to_hub: Arc<Mutex<Option<Arc<Link>>>> = Arc::default();
+    {
+        let to_hub = Arc::clone(&to_hub);
+        let to_laptop = to_laptop.clone();
+        thread::spawn(move || bridge(&laptop, since, upgrade, to_laptop.as_ref(), &to_hub));
     }
-    bound?;
-    let watching = Arc::clone(&relay);
-    thread::spawn(move || {
-        loop {
-            thread::sleep(RECLAIM_EVERY);
-            if !watching.socket.exists() {
-                let _ = watching.listen();
-            }
-        }
-    });
 
-    // Until the laptop goes away. Without the link, the relay stays for the
-    // ssh session it runs in, which carries the laptop's proxy.
-    match (&relay.link, stdin) {
-        (Some(link), Some(stdin)) => link.serve(stdin, |_| {
-            Ack::error("the server does not take requests from the laptop")
+    // Until the laptop goes away, which ends the process and so the relay's
+    // place in the hub. Without the link, the relay stays for the ssh session
+    // it runs in, which carries the laptop's proxy.
+    match (&to_laptop, stdin) {
+        (Some(link), Some(stdin)) => link.serve(stdin, move |request| {
+            let hub = to_hub.lock().unwrap().clone();
+            match hub {
+                Some(hub) => hub::answer(hub.request(request), "the server's tether hub"),
+                None => Ack::error("the server's tether hub is not running"),
+            }
         }),
         (_, Some(mut stdin)) => {
             let _ = io::copy(&mut stdin, &mut io::sink());
@@ -120,120 +82,82 @@ pub fn relay(laptop: String) -> Result<()> {
             }
         }
     }
-
-    // Remove the socket unless a newer relay has already replaced it.
-    if fs::metadata(&path).is_ok_and(|m| m.ino() == relay.inode.load(Ordering::SeqCst)) {
-        let _ = fs::remove_file(&path);
-    }
     Ok(())
 }
 
-struct Relay {
-    laptop: String,
+/// Keeps the relay joined to the hub, joining again whenever the hub goes
+/// away, and passes the hub's requests to the laptop.
+fn bridge(
+    laptop: &str,
     since: Instant,
-    /// `None` when the laptop's tether cannot talk to this one.
-    link: Option<Arc<Link>>,
-    /// Why there is no link, naming the side to upgrade.
     upgrade: Option<String>,
-    socket: PathBuf,
-    /// The inode of the socket this relay last bound, to tell it from a
-    /// newer relay's.
-    inode: AtomicU64,
-}
-
-impl Relay {
-    /// Binds the socket and serves each connection to it on its own thread.
-    /// Fails when another relay bound it first.
-    fn listen(self: &Arc<Self>) -> Result<()> {
-        let listener = UnixListener::bind(&self.socket)
-            .with_context(|| format!("could not listen on {}", self.socket.display()))?;
-        fs::set_permissions(&self.socket, fs::Permissions::from_mode(0o600))?;
-        self.inode
-            .store(fs::metadata(&self.socket)?.ino(), Ordering::SeqCst);
-        let relay = Arc::clone(self);
-        thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let relay = Arc::clone(&relay);
-                thread::spawn(move || relay.serve(stream));
+    to_laptop: Option<&Arc<Link>>,
+    to_hub: &Mutex<Option<Arc<Link>>>,
+) {
+    // Said once, not every REJOIN_AFTER, while the hub cannot be reached.
+    let mut last_error = String::new();
+    loop {
+        match hub::join(laptop, since.elapsed(), upgrade.clone()) {
+            Ok((hub, stream)) => {
+                last_error.clear();
+                *to_hub.lock().unwrap() = Some(Arc::clone(&hub));
+                let to_laptop = to_laptop.cloned();
+                let upgrade = upgrade.clone();
+                hub.serve(stream, move |request| {
+                    forward(to_laptop.as_ref(), upgrade.as_deref(), request)
+                });
+                *to_hub.lock().unwrap() = None;
             }
-        });
-        Ok(())
-    }
-
-    fn serve(&self, stream: UnixStream) {
-        let _ = stream.set_read_timeout(Some(RELAY_MARGIN));
-        let mut line = String::new();
-        let Ok(mut writer) = stream.try_clone() else {
-            return;
-        };
-        if BufReader::new(stream).read_line(&mut line).is_err() {
-            return;
+            Err(err) => {
+                let err = format!("{err:#}");
+                if err != last_error {
+                    eprintln!("tether relay: {err}");
+                    last_error = err;
+                }
+            }
         }
-        let ack = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => self.handle(request),
-            Err(err) => Ack::error(format!("bad request: {err}")),
-        };
-        let _ = writeln!(writer, "{}", serde_json::to_string(&ack).unwrap());
-    }
-
-    fn handle(&self, request: Request) -> Ack {
-        if request == Request::Status {
-            return Ack {
-                laptop: Some(self.laptop.clone()),
-                connected_secs: Some(self.since.elapsed().as_secs()),
-                upgrade: self.upgrade.clone(),
-                ..Ack::ok()
-            };
-        }
-        let Some(link) = &self.link else {
-            return Ack::error(self.upgrade.clone().unwrap_or_default());
-        };
-        let usage = request == Request::Usage;
-        let ack = match link.request(request) {
-            Ok(ack) => ack,
-            Err(Failed::NoAnswer) => Ack::error("the laptop did not answer"),
-            Err(Failed::Closed) => Ack::error("the laptop is no longer connected"),
-            Err(Failed::TooLarge) => Ack::error("the request is too large to send"),
-        };
-        if usage && ack.error.is_none() {
-            return Ack {
-                relay_cpu_us: crate::bench::cpu_us(),
-                link_bytes: Some(link.bytes()),
-                ..ack
-            };
-        }
-        ack
+        thread::sleep(REJOIN_AFTER);
     }
 }
 
-/// Sends one request to the relay and returns its answer, or `None` when no
-/// relay is running, which means no laptop is connected.
-pub fn ask(request: &Request) -> Result<Option<Ack>> {
-    let path = socket_path()?;
-    let stream = match UnixStream::connect(&path) {
-        Ok(stream) => stream,
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            return Ok(None);
-        }
-        Err(err) => return Err(err).with_context(|| format!("could not reach {}", path.display())),
+/// Passes one of the hub's requests to the laptop.
+fn forward(to_laptop: Option<&Arc<Link>>, upgrade: Option<&str>, request: Request) -> Ack {
+    let Some(link) = to_laptop else {
+        return Ack::error(upgrade.unwrap_or_default());
     };
-    stream.set_read_timeout(Some(request.timeout() + RELAY_MARGIN))?;
-    writeln!(&stream, "{}", serde_json::to_string(request)?)?;
-    let mut line = String::new();
-    BufReader::new(&stream)
-        .read_line(&mut line)
-        .context("the relay did not answer")?;
-    if line.is_empty() {
-        bail!("the relay closed the connection without answering");
+    let usage = request == Request::Usage;
+    let ack = hub::answer(link.request(request), "the laptop");
+    if usage && ack.error.is_none() {
+        return Ack {
+            relay_cpu_us: crate::bench::cpu_us(),
+            link_bytes: Some(link.bytes()),
+            ..ack
+        };
     }
-    Ok(Some(
-        serde_json::from_str(&line).context("the relay's answer was not understood")?,
-    ))
+    ack
+}
+
+/// Sends one request to the hub and returns every answer it gives, which is
+/// none when no laptop is connected or no hub is running.
+fn answers(request: &Request) -> Result<Vec<Ack>> {
+    let path = hub::socket_path()?;
+    let Some(stream) = hub::connect(&path)? else {
+        return Ok(Vec::new());
+    };
+    stream.set_read_timeout(Some(request.timeout() + hub::MARGIN))?;
+    writeln!(&stream, "{}", serde_json::to_string(request)?)?;
+    let mut acks = Vec::new();
+    for line in BufReader::new(&stream).lines() {
+        let line = line.context("the hub did not answer")?;
+        acks.push(serde_json::from_str(&line).context("the hub's answer was not understood")?);
+    }
+    Ok(acks)
+}
+
+/// Sends one request to the laptop that connected last and returns its
+/// answer, or `None` when no laptop is connected.
+pub fn ask(request: &Request) -> Result<Option<Ack>> {
+    Ok(answers(request)?.into_iter().next())
 }
 
 /// Sends a request the laptop acts on, failing with its reason if it did not.
@@ -257,19 +181,22 @@ pub fn notify(text: String) -> Result<()> {
     send(Request::Notify { text })
 }
 
-/// `tether status`: on the server, which laptop is connected; on the laptop,
-/// whether it is connected to the server.
+/// `tether status`: on the server, each connected laptop, the newest first;
+/// on the laptop, whether it is connected to the server.
 pub fn status() -> Result<()> {
-    if let Some(ack) = ask(&Request::Status)? {
+    let acks = answers(&Request::Status)?;
+    if acks.is_empty() {
+        return crate::state::status();
+    }
+    for ack in acks {
         let laptop = ack.laptop.unwrap_or_else(|| "a laptop".into());
         let since = ack.connected_secs.unwrap_or(0);
         println!("connected: {laptop}, for {}", duration(since));
         if let Some(upgrade) = ack.upgrade {
             println!("{upgrade}");
         }
-        return Ok(());
     }
-    crate::state::status()
+    Ok(())
 }
 
 /// A short human duration: "45s", "12m", "3h 5m", "2d 4h".
