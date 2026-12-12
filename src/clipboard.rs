@@ -1,10 +1,15 @@
-//! The shared clipboard: text copied on one connected machine pastes on every
-//! other.
+//! The shared clipboard: text and images copied on one connected machine
+//! paste on every other, and on the server.
 //!
 //! Each machine's `tether connect` watches its own clipboard (on Linux,
 //! [`crate::wayland`]) and sends what is copied to the hub on the server,
 //! which keeps the newest item and sends it on to every other machine, each
 //! of which puts it on its own clipboard. Nothing runs between copies.
+//!
+//! An image's bytes go to the hub as soon as it is copied, since the server
+//! is where it is pasted, but every other machine is sent only its header,
+//! and fetches the bytes when something there pastes it
+//! ([`crate::images`]).
 //!
 //! Three rules keep that from going wrong:
 //!
@@ -13,8 +18,8 @@
 //!   take an item only when it is newer than the one they hold.
 //! - **No echo.** Putting an item on the clipboard is itself a change the
 //!   watcher sees. A machine remembers the hash of the item it holds, and a
-//!   change to the same text is not a new copy, which also covers a clipboard
-//!   manager such as Klipper offering the same text again.
+//!   change to the same text and image is not a new copy, which also covers
+//!   a clipboard manager such as Klipper offering the same item again.
 //! - **Secrets stay.** A password manager marks what it copies with
 //!   `x-kde-passwordManagerHint: secret`, and such an item never leaves the
 //!   machine.
@@ -33,8 +38,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 
 use crate::config;
+use crate::hub::answer;
+use crate::images::{self, MAX_IMAGE, Store};
 use crate::link::Link;
-use crate::protocol::{Ack, Clip, Request};
+use crate::protocol::{Ack, Blob, Clip, Image, Request};
 
 /// Text longer than this is compressed: shorter, and the frame header and a
 /// zstd frame's own cost leave too little to gain.
@@ -42,6 +49,22 @@ const PACK_OVER: usize = 1024;
 /// The most text a clip unpacks to: what a link message can carry at all, so
 /// a small packed clip cannot unpack to fill the memory.
 const MAX_TEXT: usize = 64 * 1024 * 1024;
+
+/// The ways applications offer text, the best first. tether offers all of
+/// them when it sets the clipboard, so every application finds one it reads.
+pub const TEXT: [&str; 5] = [
+    "text/plain;charset=utf-8",
+    "UTF8_STRING",
+    "text/plain",
+    "TEXT",
+    "STRING",
+];
+
+/// Whether a paste asking for `mime` wants text: one of [`TEXT`], in any
+/// case, or `text`, as `wl-paste --type text` asks.
+pub fn is_text(mime: &str) -> bool {
+    mime == "text" || TEXT.iter().any(|text| text.eq_ignore_ascii_case(mime))
+}
 
 /// What this machine knows of its own clipboard, and the rules that decide
 /// what crosses. Kept apart from Wayland and the link so the rules can be
@@ -70,23 +93,27 @@ pub enum Kept {
     Same,
     /// Nothing was copied.
     Empty,
+    /// An image over [`MAX_IMAGE`], which the link cannot carry, with no
+    /// text to send in its place.
+    TooLarge,
 }
 
 impl Sync {
-    /// A change on this machine's clipboard to `text`, at `now_ms`: the clip
-    /// to send, or why it stays here. A secret's text is never read, so it
-    /// comes as empty.
+    /// A change on this machine's clipboard to `text` and `image`, at
+    /// `now_ms`: the clip to send, or why it stays here. One `withheld`, such
+    /// as a secret, whose text is never read, stays whatever it holds.
     pub fn copied(
         &mut self,
         me: &str,
         text: &[u8],
-        secret: bool,
+        image: Option<Image>,
+        withheld: Option<Kept>,
         paused: bool,
         now_ms: u64,
     ) -> Result<Clip, Kept> {
-        let hash = (!secret).then(|| hash(text));
-        if !secret {
-            if text.is_empty() {
+        let hash = withheld.is_none().then(|| key(text, image.as_ref()));
+        if withheld.is_none() {
+            if text.is_empty() && image.is_none() {
                 return Err(Kept::Empty);
             }
             if hash == self.hash {
@@ -102,13 +129,16 @@ impl Sync {
         self.clock = stamp;
         self.current = Some((stamp, me.to_owned()));
         self.hash = hash;
-        if secret {
-            return Err(Kept::Secret);
+        if let Some(kept) = withheld {
+            return Err(kept);
         }
         if paused {
             return Err(Kept::Paused);
         }
-        Ok(Clip::pack(me, stamp, text))
+        Ok(Clip {
+            image,
+            ..Clip::pack(me, stamp, text)
+        })
     }
 
     /// A clip from another machine, unpacked to `text`: whether to put it on
@@ -119,26 +149,36 @@ impl Sync {
         if paused {
             return false;
         }
-        let key = (clip.stamp, clip.origin.as_str());
         if self
             .current
             .as_ref()
-            .is_some_and(|(stamp, origin)| (*stamp, origin.as_str()) >= key)
+            .is_some_and(|(stamp, origin)| (*stamp, origin.as_str()) >= clip.key())
         {
             return false;
         }
         self.current = Some((clip.stamp, clip.origin.clone()));
-        self.hash = Some(hash(text));
+        self.hash = Some(key(text, clip.image.as_ref()));
         true
+    }
+
+    /// Whether the item with this [`key`] is the one on this machine's
+    /// clipboard.
+    pub fn holds(&self, key: u64) -> bool {
+        self.hash == Some(key)
     }
 }
 
-/// A hash to recognise text this process has already handled. Only ever
-/// compared within the process, so std's SipHash, fast on text and needing
-/// no dependency, will do; a cryptographic hash buys nothing here.
-fn hash(text: &[u8]) -> u64 {
+/// A hash to recognise an item this process has already handled: its text
+/// and its image's hash. Only ever compared within the process, so std's
+/// SipHash, fast on text and needing no dependency, will do; a cryptographic
+/// hash buys nothing here.
+pub fn key(text: &[u8], image: Option<&Image>) -> u64 {
     let mut hasher = DefaultHasher::new();
     hasher.write(text);
+    if let Some(image) = image {
+        hasher.write_u8(1);
+        hasher.write(&image.hash);
+    }
     hasher.finish()
 }
 
@@ -157,6 +197,7 @@ impl Clip {
             stamp,
             packed,
             data,
+            image: None,
         }
     }
 
@@ -184,8 +225,30 @@ impl Clip {
     }
 }
 
-/// Puts text on this machine's clipboard.
-pub type Setter = Box<dyn Fn(Arc<[u8]>) -> Result<(), String> + Send + std::marker::Sync>;
+/// An item from another machine, to put on this one's clipboard.
+pub struct Item {
+    /// UTF-8 text, empty when there is none.
+    pub text: Vec<u8>,
+    /// An image, whose bytes [`Clipboard::image`] fetches when it is pasted.
+    pub image: Option<Image>,
+    /// Its [`key`], by which the watcher knows it when it comes back.
+    pub key: u64,
+}
+
+/// Puts an item on this machine's clipboard.
+pub type Setter = Box<dyn Fn(Arc<Item>) -> Result<(), String> + Send + std::marker::Sync>;
+
+/// A copy on this machine, as the watcher read it.
+#[derive(Debug, Default)]
+pub struct Copy {
+    /// A password manager marked it secret, so none of it was read.
+    pub secret: bool,
+    pub text: Vec<u8>,
+    /// An image, by its type and bytes.
+    pub image: Option<(String, Vec<u8>)>,
+    /// An image was offered but not read, being over [`MAX_IMAGE`].
+    pub too_large: bool,
+}
 
 /// This machine's clipboard as `tether connect` shares it: the rules, the
 /// link to the server while there is one, and the way to set the clipboard
@@ -195,16 +258,27 @@ pub struct Clipboard {
     sync: Mutex<Sync>,
     link: Mutex<Option<Arc<Link>>>,
     setter: Mutex<Option<Setter>>,
+    /// The images this machine copied or fetched, `None` when the runtime
+    /// directory cannot hold them, so every paste fetches.
+    cache: Option<Store>,
+    /// Held while an image is fetched, so a second paste of it waits and
+    /// finds it in the cache rather than fetching it again.
+    fetching: Mutex<()>,
 }
 
 impl Clipboard {
     /// Starts watching this machine's clipboard, where tether can.
     pub fn start(me: String) -> Arc<Clipboard> {
+        let cache = Store::cache()
+            .inspect_err(|err| eprintln!("tether: images will not be cached: {err:#}"))
+            .ok();
         let clipboard = Arc::new(Clipboard {
             me,
             sync: Mutex::default(),
             link: Mutex::default(),
             setter: Mutex::default(),
+            cache,
+            fetching: Mutex::default(),
         });
         #[cfg(target_os = "linux")]
         {
@@ -228,21 +302,48 @@ impl Clipboard {
 
     /// Something was copied on this machine. Sends it to the server unless
     /// it is to stay here; a copy made while not connected stays here too.
-    pub fn copied(&self, text: &[u8], secret: bool) {
-        let clip = self
-            .sync
-            .lock()
-            .unwrap()
-            .copied(&self.me, text, secret, paused(), now_ms());
+    pub fn copied(&self, copy: Copy) {
+        if copy.too_large {
+            eprintln!(
+                "tether: an image over {} MiB was copied, which is too large to share",
+                MAX_IMAGE >> 20
+            );
+        }
+        let image = copy.image.as_ref().map(|(mime, bytes)| Image {
+            hash: images::hash(bytes),
+            mime: mime.clone(),
+            size: bytes.len() as u64,
+        });
+        let withheld = if copy.secret {
+            Some(Kept::Secret)
+        } else if copy.too_large && copy.text.is_empty() {
+            Some(Kept::TooLarge)
+        } else {
+            None
+        };
+        let clip = self.sync.lock().unwrap().copied(
+            &self.me,
+            &copy.text,
+            image,
+            withheld,
+            paused(),
+            now_ms(),
+        );
         let Ok(clip) = clip else { return };
+        let bytes = copy.image.map(|(_, bytes)| bytes);
+        // Kept here too, so this machine never fetches its own copy back.
+        if let (Some(image), Some(bytes), Some(cache)) = (&clip.image, &bytes, &self.cache)
+            && let Err(err) = cache.put(&image.hash, bytes)
+        {
+            eprintln!("tether: could not cache the image copied: {err}");
+        }
         let Some(link) = self.link.lock().unwrap().clone() else {
             return;
         };
         // On a thread, so the watcher is free for the next copy while a long
-        // text crosses.
+        // text or an image crosses.
         thread::spawn(move || {
-            let ack = crate::hub::answer(link.request(Request::Clipboard { clip }), "the server");
-            if let Some(reason) = ack.error {
+            if let Err(reason) = send(&link, Arc::new(clip), bytes) {
                 eprintln!("tether: the copy did not reach the server: {reason}");
             }
         });
@@ -261,14 +362,91 @@ impl Clipboard {
         if !self.sync.lock().unwrap().received(clip, &text, paused()) {
             return Ack::ok();
         }
-        match set(text.into()) {
+        let item = Item {
+            key: key(&text, clip.image.as_ref()),
+            text,
+            image: clip.image.clone(),
+        };
+        match set(Arc::new(item)) {
             Ok(()) => Ack::ok(),
             Err(reason) => Ack::error(reason),
         }
     }
+
+    /// Whether the item with this [`key`] is the one on this machine's
+    /// clipboard, as when the watcher sees tether's own item.
+    pub fn holds(&self, key: u64) -> bool {
+        self.sync.lock().unwrap().holds(key)
+    }
+
+    /// The bytes of an image from another machine, being pasted here: from
+    /// the cache, else fetched from the server.
+    pub fn image(&self, image: &Image) -> Result<Vec<u8>, String> {
+        let _one = self.fetching.lock().unwrap();
+        if let Some(bytes) = self.cache.as_ref().and_then(|cache| cache.get(&image.hash)) {
+            return Ok(bytes);
+        }
+        let link = self
+            .link
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("not connected to the server, which holds the image")?;
+        let ack = answer(
+            link.request(Request::Fetch { hash: image.hash }),
+            "the server",
+        );
+        if let Some(reason) = ack.error {
+            return Err(reason);
+        }
+        let bytes = ack.image.ok_or("the server sent no image")?.0;
+        if images::hash(&bytes) != image.hash {
+            return Err("the server sent another image than the one copied".into());
+        }
+        if let Some(cache) = &self.cache
+            && let Err(err) = cache.put(&image.hash, &bytes)
+        {
+            eprintln!("tether: could not cache the image pasted: {err}");
+        }
+        Ok(bytes)
+    }
 }
 
-fn now_ms() -> u64 {
+/// Sends a copy to the server, and with it the image's `bytes` if the
+/// server does not hold them already, so an image copied again crosses once.
+fn send(link: &Link, clip: Arc<Clip>, bytes: Option<Vec<u8>>) -> Result<(), String> {
+    let copy = || {
+        let ack = answer(
+            link.request(Request::Clipboard {
+                clip: Arc::clone(&clip),
+            }),
+            "the server",
+        );
+        match ack.error {
+            Some(reason) => Err(reason),
+            None => Ok(ack.missing),
+        }
+    };
+    if !copy()? {
+        return Ok(());
+    }
+    let (Some(image), Some(bytes)) = (&clip.image, bytes) else {
+        return Err("the server asked for an image this copy has none of".into());
+    };
+    let upload = Request::Image {
+        hash: image.hash,
+        data: Blob(bytes),
+    };
+    if let Some(reason) = answer(link.request(upload), "the server").error {
+        return Err(reason);
+    }
+    match copy()? {
+        false => Ok(()),
+        true => Err("the server did not keep the image".into()),
+    }
+}
+
+pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -348,7 +526,7 @@ mod tests {
     fn a_copy_is_sent_with_this_machines_name_and_the_time() {
         let mut sync = Sync::default();
         let clip = sync
-            .copied("desktop", b"cargo test", false, false, NOW)
+            .copied("desktop", b"cargo test", None, None, false, NOW)
             .unwrap();
         assert_eq!((clip.origin.as_str(), clip.stamp), ("desktop", NOW));
         assert_eq!(clip.text().unwrap(), b"cargo test");
@@ -358,7 +536,7 @@ mod tests {
     fn a_secret_is_never_sent_and_still_outranks_older_items() {
         let mut sync = Sync::default();
         assert_eq!(
-            sync.copied("laptop", b"", true, false, NOW),
+            sync.copied("laptop", b"", None, Some(Kept::Secret), false, NOW),
             Err(Kept::Secret)
         );
         // An item copied elsewhere just before, still on its way, does not
@@ -373,19 +551,25 @@ mod tests {
         let clip = Clip::pack("desktop", NOW, b"from the desktop");
         assert!(sync.received(&clip, b"from the desktop", false));
         assert_eq!(
-            sync.copied("laptop", b"from the desktop", false, false, NOW + 1),
+            sync.copied("laptop", b"from the desktop", None, None, false, NOW + 1),
             Err(Kept::Same)
         );
         // Text copied after that is.
-        assert!(sync.copied("laptop", b"new", false, false, NOW + 2).is_ok());
+        assert!(
+            sync.copied("laptop", b"new", None, None, false, NOW + 2)
+                .is_ok()
+        );
     }
 
     #[test]
     fn a_clipboard_manager_offering_the_same_copy_again_sends_it_once() {
         let mut sync = Sync::default();
-        assert!(sync.copied("laptop", b"once", false, false, NOW).is_ok());
+        assert!(
+            sync.copied("laptop", b"once", None, None, false, NOW)
+                .is_ok()
+        );
         assert_eq!(
-            sync.copied("laptop", b"once", false, false, NOW + 1),
+            sync.copied("laptop", b"once", None, None, false, NOW + 1),
             Err(Kept::Same)
         );
     }
@@ -393,7 +577,8 @@ mod tests {
     #[test]
     fn an_item_older_than_the_one_here_is_not_applied() {
         let mut sync = Sync::default();
-        sync.copied("laptop", b"mine", false, false, NOW).unwrap();
+        sync.copied("laptop", b"mine", None, None, false, NOW)
+            .unwrap();
         let older = Clip::pack("desktop", NOW - 1, b"theirs");
         assert!(!sync.received(&older, b"theirs", false));
         let newer = Clip::pack("desktop", NOW + 1, b"theirs");
@@ -406,7 +591,9 @@ mod tests {
         // The desktop's clock is a minute ahead of this one.
         let ahead = Clip::pack("desktop", NOW + 60_000, b"theirs");
         assert!(sync.received(&ahead, b"theirs", false));
-        let clip = sync.copied("laptop", b"mine", false, false, NOW).unwrap();
+        let clip = sync
+            .copied("laptop", b"mine", None, None, false, NOW)
+            .unwrap();
         assert!(clip.key() > ahead.key());
     }
 
@@ -415,7 +602,9 @@ mod tests {
         let mut sync = Sync::default();
         let last = Clip::pack("desktop", u64::MAX, b"theirs");
         assert!(sync.received(&last, b"theirs", false));
-        let clip = sync.copied("laptop", b"mine", false, false, NOW).unwrap();
+        let clip = sync
+            .copied("laptop", b"mine", None, None, false, NOW)
+            .unwrap();
         assert_eq!(clip.stamp, u64::MAX);
     }
 
@@ -423,11 +612,42 @@ mod tests {
     fn while_paused_copies_stay_here_and_items_from_elsewhere_are_not_applied() {
         let mut sync = Sync::default();
         assert_eq!(
-            sync.copied("laptop", b"local", false, true, NOW),
+            sync.copied("laptop", b"local", None, None, true, NOW),
             Err(Kept::Paused)
         );
         let from_desktop = Clip::pack("desktop", NOW + 1, b"remote");
         assert!(!sync.received(&from_desktop, b"remote", true));
+    }
+
+    fn image(byte: u8) -> Image {
+        Image {
+            hash: [byte; 32],
+            mime: "image/png".into(),
+            size: 10,
+        }
+    }
+
+    #[test]
+    fn an_image_put_here_from_elsewhere_is_not_sent_back_but_another_is() {
+        let mut sync = Sync::default();
+        let clip = Clip {
+            image: Some(image(1)),
+            ..Clip::pack("desktop", NOW, b"")
+        };
+        assert!(sync.received(&clip, b"", false));
+        // The watcher knows it by its key without reading it.
+        assert!(sync.holds(key(b"", Some(&image(1)))));
+        assert_eq!(
+            sync.copied("laptop", b"", Some(image(1)), None, false, NOW + 1),
+            Err(Kept::Same)
+        );
+        // The same image with text is another item, as is another image.
+        let with_text = sync.copied("laptop", b"alt", Some(image(1)), None, false, NOW + 2);
+        assert_eq!(with_text.unwrap().image, Some(image(1)));
+        assert!(
+            sync.copied("laptop", b"alt", Some(image(2)), None, false, NOW + 3)
+                .is_ok()
+        );
     }
 
     #[test]

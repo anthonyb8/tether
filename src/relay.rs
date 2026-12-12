@@ -26,6 +26,7 @@ pub fn relay(laptop: String) -> Result<()> {
     let mut stdout = io::stdout();
     writeln!(stdout, "{}", link::hello())?;
     stdout.flush()?;
+    crate::standin::install();
     // The laptop's hello, read on a thread so that a laptop whose tether
     // predates it, and so sends none, is given up on.
     let (hellos, hello) = mpsc::channel();
@@ -196,6 +197,8 @@ pub fn status() -> Result<()> {
             println!("{upgrade}");
         }
     }
+    // A hub answered, so this is the server.
+    println!("{}", crate::standin::status());
     Ok(())
 }
 

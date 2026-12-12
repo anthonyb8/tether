@@ -79,7 +79,7 @@ On the server one `tether hub` serves every connected laptop: the first laptop's
 
 ## Share the clipboard
 
-Text copied on one connected machine pastes on every other, with nothing to run:
+Text and images copied on one connected machine paste on every other, and on the server, with nothing to run:
 
 ```sh
 tether clipboard pause    # copies stay on this machine, and others' stay off it
@@ -94,9 +94,24 @@ When two machines copy at once, the later copy wins on every machine, and a copy
 A copy a password manager marks secret, as KeePassXC does, never leaves the machine it was copied on.
 Text over 1 KB is compressed on the way.
 A pause lasts until `tether clipboard resume` or the end of the login.
-Only text is shared for now, and only on Linux with Wayland: on macOS, and under X11, the clipboard stays off.
+The clipboard is watched only on Linux with Wayland: on macOS, and under X11, it stays off.
 On a Wayland desktop without data-control, such as GNOME, it stays off too, and `status` says so; restart `tether connect` after switching to a desktop that has it.
 A `tether connect` started before the desktop waits for it, and shares the clipboard once it is up.
+
+An image, such as a screenshot copied to the clipboard, goes to the server as soon as it is copied, since that is where it is pasted.
+Every other machine is told only that there is one, and fetches it from the server when something there pastes it.
+Images are known by a BLAKE3 hash of their bytes, so one copied twice, or pasted twice, crosses once.
+The server keeps up to 256 MB of them in `~/.cache/tether/images`, and each machine up to 64 MB in `tether-images` in its runtime directory, which goes at logout; each drops the least recently used first.
+An image over 64 MiB is not shared, and `tether connect`'s log says so.
+
+The server has no display, so nothing there could read a clipboard: tether answers there for `wl-paste`, `wl-copy` and `xclip` instead.
+A program on the server that pastes through them, such as Claude Code on Ctrl+V, gets the shared clipboard, and one that copies through them, as `echo hi | wl-copy` does, puts it on every connected machine.
+They are links to tether, which `tether relay` adds next to tether when a laptop connects, as `~/.local/bin/wl-paste` and the like, when that directory is on PATH; it never replaces a file already there, and the links work only where that directory comes before the real tools on PATH.
+`tether status` on the server ends with a line saying where they are, or why a paste there misses them: the directory is not on PATH or not writable, a real tool comes first on PATH, or a file of that name is already there.
+When `WAYLAND_DISPLAY` names a live display, the `wl-paste` and `wl-copy` links run the real tools instead, the next of that name on PATH, and `xclip` does the same when `DISPLAY` does, so a desktop on the server keeps its own clipboard.
+`xclip` answers only for `-selection clipboard`, not the primary selection.
+With no machine connected, they exit 1 at once, saying so.
+`wl-paste --type image` pastes the image whatever its type, as `wl-paste` does.
 
 ## Share a port with your phone
 

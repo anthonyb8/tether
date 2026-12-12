@@ -525,7 +525,7 @@ fn with_an_older_tether_on_the_server_the_proxy_stays_and_status_names_the_serve
 fn with_a_newer_tether_on_the_server_the_proxy_stays_and_status_names_the_laptop() {
     mismatched_server(
         "connect-new-server",
-        r#"{"type":"hello","version":4}"#,
+        r#"{"type":"hello","version":5}"#,
         "this laptop",
     );
 }

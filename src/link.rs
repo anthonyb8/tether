@@ -16,7 +16,9 @@
 //! they are, never base64. A message longer than [`CHUNK`] goes in several
 //! frames, each but the last with [`MORE`] set in its stream byte, so a
 //! control frame can go out between two chunks of a large transfer. Each side
-//! writes the control stream first, then clipboard, then bulk.
+//! writes the control stream first, then clipboard, then bulk. An ack goes
+//! on its request's stream, so an image coming back to a fetch waits behind
+//! a text as the fetch did.
 //!
 //! Either side can start a request; each keeps the ids it started waiting
 //! for their acks. `TETHER_DEBUG=1` prints every frame to stderr.
@@ -35,7 +37,7 @@ use crate::protocol::{Ack, Request};
 
 /// The link's version, raised whenever a frame or a message changes shape.
 /// The JSON lines before the hello were version 1.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// How long a side waits for the other's hello once the connection is up.
 /// Both send theirs at once, so only a tether from before the hello takes
@@ -48,7 +50,7 @@ pub const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 const CHUNK: usize = 64 * 1024;
 /// The most a whole message may be once its chunks are joined. A peer past
 /// it is broken, and buffering its frames would grow without end.
-const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 /// A stream byte and a 4-byte length.
 const HEADER: usize = 5;
 /// Set in the stream byte of every frame of a message but its last.
@@ -77,7 +79,7 @@ enum Message {
     Ack { id: u64, ack: Ack },
 }
 
-/// The line each side opens with, `{"type":"hello","version":3}`. An enum,
+/// The line each side opens with, `{"type":"hello","version":4}`. An enum,
 /// since serde checks the tag only of an enum.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -285,12 +287,13 @@ impl Link {
             }
             Message::Request { id, request } => {
                 let counted = !request.is_bench();
+                let stream = request.stream();
                 self.count(counted, bytes);
                 let link = Arc::clone(self);
                 let handle = Arc::clone(handle);
                 thread::spawn(move || {
                     let ack = handle(request);
-                    let _ = link.send(Stream::Control, &Message::Ack { id, ack }, counted);
+                    let _ = link.send(stream, &Message::Ack { id, ack }, counted);
                 });
             }
         }

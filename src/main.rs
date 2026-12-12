@@ -5,6 +5,7 @@ mod clipboard;
 mod config;
 mod connect;
 mod hub;
+mod images;
 mod laptop;
 mod link;
 mod protocol;
@@ -12,6 +13,7 @@ mod relay;
 mod service;
 mod share;
 mod spawn;
+mod standin;
 mod state;
 mod tailscale;
 #[cfg(target_os = "linux")]
@@ -25,6 +27,10 @@ use clap::Parser;
 use cli::{Cli, ClipboardAction, Command};
 
 fn main() -> ExitCode {
+    // Run as wl-paste, wl-copy or xclip, through a link the relay made.
+    if let Some(tool) = standin::called_as() {
+        return standin::run(tool);
+    }
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Share { port, public } => share::share(port, public),

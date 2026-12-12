@@ -109,8 +109,16 @@ impl Sway {
     /// Copies `text` as an application does, holding the clipboard until
     /// something else is copied, which ends it.
     fn copy(&self, text: &str) -> Copied {
-        let mut child = self
-            .command("wl-copy")
+        self.copy_as(None, text.as_bytes())
+    }
+
+    /// Copies `bytes` as `mime`, as a screenshot tool copies an image.
+    fn copy_as(&self, mime: Option<&str>, bytes: &[u8]) -> Copied {
+        let mut command = self.command("wl-copy");
+        if let Some(mime) = mime {
+            command.args(["--type", mime]);
+        }
+        let mut child = command
             .arg("--foreground")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -118,13 +126,36 @@ impl Sway {
             .spawn()
             .unwrap();
         // On stdin, as a long text is over what one argument may be.
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(text.as_bytes())
-            .unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
         Copied(child)
+    }
+
+    /// What pastes here as `mime`.
+    fn paste_as(&self, mime: &str) -> Vec<u8> {
+        let out = self
+            .command("wl-paste")
+            .args(["--type", mime])
+            .stderr(Stdio::null())
+            .output()
+            .unwrap();
+        out.stdout
+    }
+
+    /// Waits for the clipboard here to offer `mime`.
+    fn wait_to_offer(&self, mime: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let out = self
+                .command("wl-paste")
+                .arg("--list-types")
+                .output()
+                .unwrap();
+            if stdout(&out).lines().any(|offered| offered == mime) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{mime} never offered here");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn paste(&self) -> String {
@@ -184,6 +215,37 @@ struct Connect {
     child: Child,
     /// Every frame it sent and received, shown when the test fails.
     log: PathBuf,
+}
+
+impl Connect {
+    /// How many requests of `kind`, such as `Fetch`, this machine's tether
+    /// sent the server, from the frames it logged; the log holds the
+    /// relay's too, which ssh passes on.
+    fn sent(&self, kind: &str) -> usize {
+        let request = format!("request: {kind} {{");
+        self.log()
+            .lines()
+            .filter(|line| line.starts_with("tether laptop: sent ") && line.contains(&request))
+            .count()
+    }
+
+    /// Whether this machine's tether sends no more than `count` requests of
+    /// `kind` for a while, for a check that something is not sent, which
+    /// would come from a thread of its own some time after the copy.
+    fn sends_no_more(&self, kind: &str, count: usize) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if self.sent(kind) > count {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.sent(kind) == count
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
 }
 
 impl Drop for Connect {
@@ -290,7 +352,10 @@ fn servers_laptops(sandbox: &Sandbox) -> usize {
         .env("XDG_RUNTIME_DIR", sandbox.dir.join("run"))
         .output()
         .unwrap();
-    stdout(&out).lines().count()
+    stdout(&out)
+        .lines()
+        .filter(|line| line.starts_with("connected: "))
+        .count()
 }
 
 #[test]
@@ -677,4 +742,95 @@ fn while_paused_copies_stay_on_the_machine_until_resume() {
     on_desktop("resume");
     let _holder = desktop.copy("shared again");
     laptop.wait_to_paste("shared again", Instant::now());
+}
+
+/// Not a real PNG, which nothing here decodes, but starting as one does.
+fn png(len: usize) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend((0..len as u32).map(|i| (i % 251) as u8));
+    png
+}
+
+/// What the server's `xclip` stand-in pastes as `mime`, as Claude Code
+/// there pastes on Ctrl+V.
+fn paste_on_server(sandbox: &Sandbox, mime: &str) -> Vec<u8> {
+    let out = Command::new(sandbox.dir.join("bin/xclip"))
+        .args(["-selection", "clipboard", "-o", "-t", mime])
+        .env("HOME", &sandbox.dir)
+        .env("XDG_RUNTIME_DIR", sandbox.dir.join("run"))
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("DISPLAY")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", common::stderr(&out));
+    out.stdout
+}
+
+#[test]
+fn an_image_copied_on_one_machine_pastes_on_the_other_and_on_the_server_crossing_once() {
+    if let Some(reason) = missing() {
+        eprintln!("skipped: {reason}");
+        return;
+    }
+    let sandbox = server("clipboard-image");
+    let desktop = Sway::start(&sandbox, "desktop");
+    let laptop = Sway::start(&sandbox, "laptop");
+    let on_desktop = connect(&sandbox, &desktop, 1);
+    let on_laptop = connect(&sandbox, &laptop, 2);
+
+    let shot = png(300 * 1024);
+    let mut holder = desktop.copy_as(Some("image/png"), &shot);
+    laptop.wait_to_offer("image/png");
+    // The server got its bytes as it was copied; the laptop only its header.
+    assert_eq!(paste_on_server(&sandbox, "image/png"), shot);
+    assert!(
+        on_laptop.sends_no_more("Fetch", 0),
+        "fetched before it was pasted: {}",
+        on_laptop.log()
+    );
+    assert_eq!(laptop.paste_as("image/png"), shot);
+    assert_eq!(laptop.paste_as("image/png"), shot);
+    assert_eq!(on_laptop.sent("Fetch"), 1, "{}", on_laptop.log());
+    assert!(
+        holder.holds_the_clipboard(),
+        "the image came back to the desktop"
+    );
+
+    // Copied again after something else, it crosses neither way again.
+    let _holder = desktop.copy("in between");
+    laptop.wait_to_paste("in between", Instant::now());
+    let _holder = desktop.copy_as(Some("image/png"), &shot);
+    laptop.wait_to_offer("image/png");
+    assert_eq!(laptop.paste_as("image/png"), shot);
+    assert!(on_desktop.sends_no_more("Image", 1), "{}", on_desktop.log());
+    assert_eq!(on_laptop.sent("Fetch"), 1, "{}", on_laptop.log());
+}
+
+#[test]
+fn an_image_too_large_to_share_stays_and_the_next_copy_still_crosses() {
+    if let Some(reason) = missing() {
+        eprintln!("skipped: {reason}");
+        return;
+    }
+    let sandbox = server("clipboard-image-large");
+    let desktop = Sway::start(&sandbox, "desktop");
+    let laptop = Sway::start(&sandbox, "laptop");
+    let on_desktop = connect(&sandbox, &desktop, 1);
+    let _on_laptop = connect(&sandbox, &laptop, 2);
+
+    let _holder = desktop.copy_as(Some("image/png"), &png(65 << 20));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !on_desktop.log().contains("too large to share") {
+        assert!(Instant::now() < deadline, "{}", on_desktop.log());
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _holder = desktop.copy("after the large one");
+    laptop.wait_to_paste("after the large one", Instant::now());
+    // Only the text was sent: neither the image nor its header.
+    assert!(
+        on_desktop.sends_no_more("Clipboard", 1),
+        "{}",
+        on_desktop.log()
+    );
+    assert_eq!(on_desktop.sent("Image"), 0, "{}", on_desktop.log());
 }

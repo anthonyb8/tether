@@ -11,6 +11,7 @@
 //! flattened or skipped fields, none of which postcard can read back. A field
 //! is added at the end, with [`crate::link::VERSION`] raised.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -33,9 +34,19 @@ pub enum Request {
     /// measure them over a window.
     Usage,
     /// Something copied on a laptop: sent by that laptop to the hub, which
-    /// keeps the newest and sends it on to every other laptop.
-    Clipboard { clip: Clip },
+    /// keeps the newest and sends it on to every other laptop. Shared, so
+    /// the hub sends one item to every laptop without a copy for each.
+    Clipboard { clip: Arc<Clip> },
+    /// The bytes of an image a laptop copied, sent to the hub when it
+    /// answers a [`Request::Clipboard`] with [`Ack::missing`].
+    Image { hash: Hash, data: Blob },
+    /// The bytes of an image the hub holds, which a laptop asks for only
+    /// when something there pastes it.
+    Fetch { hash: Hash },
 }
+
+/// A BLAKE3 hash, which names an image's bytes wherever they are kept.
+pub type Hash = [u8; 32];
 
 impl Request {
     /// How long the side that sends it waits for the other's ack. A request
@@ -52,14 +63,17 @@ impl Request {
             Request::Ping => Duration::from_secs(1),
             // Nobody waits on it, and a long text on a slow link takes a while.
             Request::Clipboard { .. } => Duration::from_secs(30),
+            // Up to 64 MiB, which takes a minute at 1 MB/s.
+            Request::Image { .. } | Request::Fetch { .. } => Duration::from_secs(120),
         }
     }
 
-    /// The stream it travels on, so a long copied text never holds up a tab
-    /// to open, nor a later image a text.
+    /// The stream it and its ack travel on, so a long copied text never
+    /// holds up a tab to open, nor an image a text.
     pub fn stream(&self) -> Stream {
         match self {
             Request::Clipboard { .. } => Stream::Clipboard,
+            Request::Image { .. } | Request::Fetch { .. } => Stream::Bulk,
             _ => Stream::Control,
         }
     }
@@ -83,8 +97,46 @@ pub struct Clip {
     pub stamp: u64,
     /// Whether `data` is zstd-compressed.
     pub packed: bool,
-    /// UTF-8 text.
+    /// UTF-8 text, empty for an image copied without any.
     pub data: Vec<u8>,
+    /// An image copied with it, by its header alone: its bytes cross only
+    /// to where it is pasted.
+    pub image: Option<Image>,
+}
+
+/// An image on the clipboard, as the machines that do not hold its bytes
+/// know it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Image {
+    pub hash: Hash,
+    /// The type it was copied as, such as `image/png`.
+    pub mime: String,
+    pub size: u64,
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Image")
+            .field("hash", &hex(&self.hash[..8]))
+            .field("mime", &self.mime)
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+/// An image's bytes, which `TETHER_DEBUG` shows only the size of.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blob(pub Vec<u8>);
+
+impl std::fmt::Debug for Blob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Blob({} B)", self.0.len())
+    }
+}
+
+/// Bytes as lowercase hex, as an image's hash names its file.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Clip {
@@ -104,6 +156,7 @@ impl std::fmt::Debug for Clip {
             .field("stamp", &self.stamp)
             .field("packed", &self.packed)
             .field("bytes", &self.data.len())
+            .field("image", &self.image)
             .finish()
     }
 }
@@ -127,6 +180,11 @@ pub struct Ack {
     /// For a status request: why the link is off though the laptop is
     /// connected, naming the side whose tether to upgrade.
     pub upgrade: Option<String>,
+    /// For a clipboard request: the hub holds no bytes for the clip's
+    /// image, so the laptop sends them and the clip again.
+    pub missing: bool,
+    /// For a fetch: the image's bytes.
+    pub image: Option<Blob>,
 }
 
 impl Ack {

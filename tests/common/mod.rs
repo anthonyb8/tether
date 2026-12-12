@@ -68,12 +68,15 @@ impl Sandbox {
         // connect's state live. And no systemd service's id, which a test
         // run from one inherits, so a connect is not taken for the
         // background one, which asks the real systemd for the desktop.
+        // And no cache directory but the sandbox's, where the hub keeps
+        // images.
         cmd.args(args)
             .env("PATH", path)
             .env("HOME", &self.dir)
             .env("XDG_RUNTIME_DIR", self.dir.join("run"))
             .env_remove("INVOCATION_ID")
             .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_CACHE_HOME")
             .env_remove("TETHER_HOST")
             .env_remove("TETHER_PORT");
         cmd
@@ -162,11 +165,12 @@ pub mod wire {
 
     use serde::{Deserialize, Serialize};
 
-    pub const HELLO: &str = r#"{"type":"hello","version":3}"#;
+    pub const HELLO: &str = r#"{"type":"hello","version":4}"#;
 
     /// The streams, by their byte.
     pub const CONTROL: u8 = 0;
     pub const CLIPBOARD: u8 = 1;
+    pub const BULK: u8 = 2;
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub enum Request {
@@ -176,6 +180,8 @@ pub mod wire {
         Ping,
         Usage,
         Clipboard { clip: Clip },
+        Image { hash: [u8; 32], data: Vec<u8> },
+        Fetch { hash: [u8; 32] },
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +190,14 @@ pub mod wire {
         pub stamp: u64,
         pub packed: bool,
         pub data: Vec<u8>,
+        pub image: Option<Image>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Image {
+        pub hash: [u8; 32],
+        pub mime: String,
+        pub size: u64,
     }
 
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +209,8 @@ pub mod wire {
         pub relay_cpu_us: Option<u64>,
         pub link_bytes: Option<u64>,
         pub upgrade: Option<String>,
+        pub missing: bool,
+        pub image: Option<Vec<u8>>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

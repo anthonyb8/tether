@@ -36,21 +36,21 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_offer_v1 as wlr_offer, zwlr_data_control_source_v1 as wlr_source,
 };
 
-use crate::clipboard::{self, Clipboard};
+use crate::clipboard::{self, Clipboard, Copy, Item, TEXT};
 use crate::connect::Backoff;
+use crate::images::MAX_IMAGE;
 
-/// The ways applications offer text, the best first. tether offers all of
-/// them when it sets the clipboard, so every application finds one it reads.
-const TEXT: [&str; 5] = [
-    "text/plain;charset=utf-8",
-    "UTF8_STRING",
-    "text/plain",
-    "TEXT",
-    "STRING",
-];
 /// What KeePassXC, KWallet and other password managers offer alongside a
 /// password, with the value `secret`.
 const SECRET_HINT: &str = "x-kde-passwordManagerHint";
+/// The image type read when a copy offers it, as screenshot tools do and
+/// what a paste most often asks for; else the first `image/` type offered.
+const PNG: &str = "image/png";
+/// What tether offers alongside every item it puts on the clipboard, with
+/// the item's [`clipboard::key`] in hex, so the watcher knows the item when
+/// it, or a clipboard manager offering it again, comes back, without reading
+/// an image whose bytes it would first have to fetch.
+const MARKER: &str = "application/x-tether-item";
 /// How long an application may go quiet while handing over what it offered
 /// before the copy is given up on, so one that never finishes cannot stop
 /// every later copy from being read.
@@ -156,8 +156,8 @@ fn session(clipboard: &Arc<Clipboard>) -> Ended {
     let board = Arc::new(board);
     {
         let (conn, qh, board) = (conn.clone(), qh.clone(), Arc::clone(&board));
-        clipboard.watching(Some(Box::new(move |text| {
-            board.set(&qh, text);
+        clipboard.watching(Some(Box::new(move |item| {
+            board.set(&qh, item);
             conn.flush()
                 .map_err(|err| format!("could not set the clipboard: {err}"))
         })));
@@ -166,6 +166,7 @@ fn session(clipboard: &Arc<Clipboard>) -> Ended {
 
     let mut watcher = Watcher {
         reads,
+        clipboard: Arc::clone(clipboard),
         first: true,
         finished: false,
     };
@@ -303,6 +304,9 @@ const INOTIFY_HEAD: usize = std::mem::size_of::<libc::inotify_event>();
 /// What the event thread hands the reading thread.
 struct Watcher {
     reads: Sender<Offer>,
+    /// To fetch the bytes of an image tether put on the clipboard, when
+    /// something pastes it.
+    clipboard: Arc<Clipboard>,
     /// Whether the next selection is the one the compositor announces on
     /// connecting, which was copied before tether was watching, so is not a
     /// copy to send.
@@ -327,35 +331,77 @@ impl Watcher {
 /// Reads each copy in turn and passes it on.
 fn read_copies(conn: &Connection, clipboard: &Clipboard, offers: &Receiver<Offer>) {
     for offer in offers {
-        let mimes = offer.mimes();
-        // Offering the hint at all marks a secret: `secret` is its only
-        // value in use, and not reading it means no slow, empty or odd hint
-        // can let a password out. A secret's text is never read at all.
-        let secret = mimes.iter().any(|mime| mime == SECRET_HINT);
-        let text = match TEXT
-            .iter()
-            .find(|text| mimes.iter().any(|mime| mime == *text))
-        {
-            _ if secret => Some(Vec::new()),
-            Some(text) => read(conn, &offer, text, MAX_READ)
-                .filter(|bytes| std::str::from_utf8(bytes).is_ok()),
-            // Not text, such as an image, which this tether does not share.
-            None => None,
-        };
+        let copy = read_copy(conn, clipboard, &offer);
         offer.destroy();
         let _ = conn.flush();
-        if let Some(text) = text {
-            clipboard.copied(&text, secret);
+        if let Some(copy) = copy {
+            clipboard.copied(copy);
         }
     }
 }
 
-/// What the application behind `offer` gives for `mime`, or `None` when it
-/// gives nothing, too much, or takes too long.
-fn read(conn: &Connection, offer: &Offer, mime: &str, max: usize) -> Option<Vec<u8>> {
-    let (mut file, writing) = std::io::pipe().ok()?;
+/// What was copied, or `None` when it is nothing tether shares or the item
+/// tether itself put there.
+fn read_copy(conn: &Connection, clipboard: &Clipboard, offer: &Offer) -> Option<Copy> {
+    let mimes = offer.mimes();
+    let offers = |wanted: &str| mimes.iter().any(|mime| mime == wanted);
+    // Offering the hint at all marks a secret: `secret` is its only value in
+    // use, and not reading it means no slow, empty or odd hint can let a
+    // password out. A secret is never read at all.
+    if offers(SECRET_HINT) {
+        return Some(Copy {
+            secret: true,
+            ..Copy::default()
+        });
+    }
+    if offers(MARKER)
+        && let Ok(key) = read(conn, offer, MARKER, 64)
+        && let Some(key) = std::str::from_utf8(&key)
+            .ok()
+            .and_then(|key| u64::from_str_radix(key, 16).ok())
+        && clipboard.holds(key)
+    {
+        return None;
+    }
+    let mut copy = Copy::default();
+    if let Some(text) = TEXT.iter().find(|text| offers(text))
+        && let Ok(text) = read(conn, offer, text, MAX_READ)
+        && std::str::from_utf8(&text).is_ok()
+    {
+        copy.text = text;
+    }
+    let image = if offers(PNG) {
+        Some(PNG)
+    } else {
+        mimes
+            .iter()
+            .map(String::as_str)
+            .find(|mime| mime.starts_with("image/"))
+    };
+    if let Some(mime) = image {
+        match read(conn, offer, mime, MAX_IMAGE) {
+            Ok(bytes) if !bytes.is_empty() => copy.image = Some((mime.to_owned(), bytes)),
+            Err(Unread::TooLarge) => copy.too_large = true,
+            _ => {}
+        }
+    }
+    // Not text or an image, such as files, which tether does not share.
+    (!copy.text.is_empty() || copy.image.is_some() || copy.too_large).then_some(copy)
+}
+
+/// Why nothing was read.
+enum Unread {
+    /// Over the most asked for.
+    TooLarge,
+    /// The application gave nothing, or took too long.
+    Failed,
+}
+
+/// What the application behind `offer` gives for `mime`, up to `max` bytes.
+fn read(conn: &Connection, offer: &Offer, mime: &str, max: usize) -> Result<Vec<u8>, Unread> {
+    let (mut file, writing) = std::io::pipe().map_err(|_| Unread::Failed)?;
     offer.receive(mime, writing.as_fd());
-    conn.flush().ok()?;
+    conn.flush().map_err(|_| Unread::Failed)?;
     // The application holds its own copy of the write end now; once it
     // closes it, the read below ends.
     drop(writing);
@@ -370,23 +416,37 @@ fn read(conn: &Connection, offer: &Offer, mime: &str, max: usize) -> Option<Vec<
         // SAFETY: poll reads and writes only the one pollfd it is given.
         let ready = unsafe { libc::poll(&mut poll, 1, READ_TIMEOUT.as_millis() as libc::c_int) };
         if ready <= 0 {
-            return None;
+            return Err(Unread::Failed);
         }
         match file.read(&mut buf) {
-            Ok(0) => return Some(bytes),
+            Ok(0) => return Ok(bytes),
             Ok(n) if bytes.len() + n <= max => bytes.extend_from_slice(&buf[..n]),
-            _ => return None,
+            Ok(_) => return Err(Unread::TooLarge),
+            Err(_) => return Err(Unread::Failed),
         }
     }
 }
 
-/// Hands `text` to an application pasting it, on a thread of its own, so a
-/// slow one holds up nothing.
-fn serve(text: &Arc<[u8]>, fd: OwnedFd) {
-    let text = Arc::clone(text);
+/// Hands `item` as `mime` to an application pasting it, on a thread of its
+/// own, so a slow one, or an image's fetch, holds up nothing.
+fn serve(clipboard: &Arc<Clipboard>, item: &Arc<Item>, mime: &str, fd: OwnedFd) {
+    let (clipboard, item, mime) = (Arc::clone(clipboard), Arc::clone(item), mime.to_owned());
     thread::spawn(move || {
+        let bytes = match &item.image {
+            _ if mime == MARKER => format!("{:x}", item.key).into_bytes(),
+            Some(image) if image.mime == mime => match clipboard.image(image) {
+                Ok(bytes) => bytes,
+                Err(reason) => {
+                    // Closing the pipe tells the application there is
+                    // nothing to paste.
+                    eprintln!("tether: could not paste the image: {reason}");
+                    return;
+                }
+            },
+            _ => item.text.clone(),
+        };
         // A paste the application gave up on is not tether's to report.
-        let _ = File::from(fd).write_all(&text);
+        let _ = File::from(fd).write_all(&bytes);
     });
 }
 
@@ -404,21 +464,29 @@ enum Board {
 }
 
 impl Board {
-    /// Puts `text` on the clipboard, offered as every text type, and serves
-    /// it until something else is copied.
-    fn set(&self, qh: &QueueHandle<Watcher>, text: Arc<[u8]>) {
+    /// Puts `item` on the clipboard, its text offered as every text type
+    /// and its image as the type it was copied as, and serves it until
+    /// something else is copied.
+    fn set(&self, qh: &QueueHandle<Watcher>, item: Arc<Item>) {
+        let text: &[&str] = if item.text.is_empty() { &[] } else { &TEXT };
+        let mimes: Vec<String> = text
+            .iter()
+            .map(|mime| (*mime).to_owned())
+            .chain(item.image.as_ref().map(|image| image.mime.clone()))
+            .chain([MARKER.to_owned()])
+            .collect();
         match self {
             Board::Ext(manager, device) => {
-                let source = manager.create_data_source(qh, text);
-                for mime in TEXT {
-                    source.offer(mime.into());
+                let source = manager.create_data_source(qh, Arc::clone(&item));
+                for mime in &mimes {
+                    source.offer(mime.clone());
                 }
                 device.set_selection(Some(&source));
             }
             Board::Wlr(manager, device) => {
-                let source = manager.create_data_source(qh, text);
-                for mime in TEXT {
-                    source.offer(mime.into());
+                let source = manager.create_data_source(qh, Arc::clone(&item));
+                for mime in &mimes {
+                    source.offer(mime.clone());
                 }
                 device.set_selection(Some(&source));
             }
@@ -539,17 +607,19 @@ macro_rules! data_control {
             }
         }
 
-        impl Dispatch<$source::$Source, Arc<[u8]>> for Watcher {
+        impl Dispatch<$source::$Source, Arc<Item>> for Watcher {
             fn event(
-                _: &mut Self,
+                watcher: &mut Self,
                 source: &$source::$Source,
                 event: $source::Event,
-                text: &Arc<[u8]>,
+                item: &Arc<Item>,
                 _: &Connection,
                 _: &QueueHandle<Self>,
             ) {
                 match event {
-                    $source::Event::Send { fd, .. } => serve(text, fd),
+                    $source::Event::Send { mime_type, fd } => {
+                        serve(&watcher.clipboard, item, &mime_type, fd)
+                    }
                     // Something else was copied; this text is no longer offered.
                     $source::Event::Cancelled => source.destroy(),
                     _ => {}

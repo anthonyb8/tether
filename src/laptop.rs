@@ -28,6 +28,9 @@ pub fn handle(request: Request, settings: &Settings, clipboard: &Clipboard) -> A
             ..Ack::ok()
         },
         Request::Clipboard { clip } => clipboard.receive(&clip),
+        Request::Image { .. } | Request::Fetch { .. } => {
+            Ack::error("images are kept by the server, not the laptop")
+        }
     }
 }
 
