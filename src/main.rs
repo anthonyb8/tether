@@ -1,3 +1,4 @@
+mod bench;
 mod browser;
 mod cli;
 mod config;
@@ -12,6 +13,7 @@ mod state;
 mod tailscale;
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser;
 
@@ -34,6 +36,7 @@ fn main() -> ExitCode {
         Command::Relay { from } => relay::relay(from),
         Command::Open { url } => relay::open(url),
         Command::Status => relay::status(),
+        Command::Bench { window } => bench::bench(Duration::from_secs(window)),
         Command::Browser { host } => browser::browser(host),
         Command::Notify { text } => relay::notify(text.join(" ")),
     };

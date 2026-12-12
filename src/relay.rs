@@ -53,6 +53,7 @@ pub fn relay(laptop: String) -> Result<()> {
         stdout: Mutex::new(io::stdout()),
         waiting: Mutex::new(HashMap::new()),
         next_id: Mutex::new(0),
+        link_bytes: AtomicU64::new(0),
         socket: path.clone(),
         inode: AtomicU64::new(0),
     });
@@ -80,13 +81,16 @@ pub fn relay(laptop: String) -> Result<()> {
     // The laptop's acks, until it goes away.
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else { break };
-        let Ok(ack) = serde_json::from_str::<Ack>(&line) else {
-            continue;
-        };
-        if let Some(id) = ack.id
-            && let Some(waiter) = relay.waiting.lock().unwrap().remove(&id)
-        {
-            let _ = waiter.send(ack);
+        let ack = serde_json::from_str::<Ack>(&line).ok();
+        let waiter = ack
+            .as_ref()
+            .and_then(|ack| ack.id)
+            .and_then(|id| relay.waiting.lock().unwrap().remove(&id));
+        if !waiter.as_ref().is_some_and(|waiter| waiter.bench) {
+            relay.count(&line);
+        }
+        if let (Some(waiter), Some(ack)) = (waiter, ack) {
+            let _ = waiter.ack.send(ack);
         }
     }
 
@@ -101,12 +105,20 @@ struct Relay {
     laptop: String,
     since: Instant,
     stdout: Mutex<io::Stdout>,
-    waiting: Mutex<HashMap<u64, Sender<Ack>>>,
+    waiting: Mutex<HashMap<u64, Waiter>>,
     next_id: Mutex<u64>,
+    /// Bytes carried to and from the laptop, leaving out `bench`'s own.
+    link_bytes: AtomicU64,
     socket: PathBuf,
     /// The inode of the socket this relay last bound, to tell it from a
     /// newer relay's.
     inode: AtomicU64,
+}
+
+/// A request forwarded to the laptop, waiting for its ack.
+struct Waiter {
+    ack: Sender<Ack>,
+    bench: bool,
 }
 
 impl Relay {
@@ -157,9 +169,19 @@ impl Relay {
             *next += 1;
             *next
         };
+        // `bench`'s own requests are left out of the link's byte count, so
+        // they do not count as the traffic they measure.
+        let bench = matches!(request, Request::Ping | Request::Usage);
+        let usage = request == Request::Usage;
         let (tx, rx) = mpsc::channel();
-        self.waiting.lock().unwrap().insert(id, tx);
+        self.waiting
+            .lock()
+            .unwrap()
+            .insert(id, Waiter { ack: tx, bench });
         let line = serde_json::to_string(&Envelope { id, request }).unwrap();
+        if !bench {
+            self.count(&line);
+        }
         let sent = {
             let mut out = self.stdout.lock().unwrap();
             writeln!(out, "{line}").and_then(|()| out.flush())
@@ -171,13 +193,26 @@ impl Relay {
             Err(_) => Ack::error("the laptop is no longer connected"),
         };
         self.waiting.lock().unwrap().remove(&id);
+        if usage && ack.error.is_none() {
+            return Ack {
+                relay_cpu_us: crate::bench::cpu_us(),
+                link_bytes: Some(self.link_bytes.load(Ordering::SeqCst)),
+                ..ack
+            };
+        }
         ack
+    }
+
+    /// Adds a line and its newline to the bytes carried on the link.
+    fn count(&self, line: &str) {
+        self.link_bytes
+            .fetch_add(line.len() as u64 + 1, Ordering::SeqCst);
     }
 }
 
 /// Sends one request to the relay and returns its answer, or `None` when no
 /// relay is running, which means no laptop is connected.
-fn ask(request: &Request) -> Result<Option<Ack>> {
+pub fn ask(request: &Request) -> Result<Option<Ack>> {
     let path = socket_path()?;
     let stream = match UnixStream::connect(&path) {
         Ok(stream) => stream,

@@ -221,3 +221,99 @@ fn notify_sends_its_words_as_one_message() {
     assert!(out.status.success(), "{}", stderr(&out));
     laptop.disconnect();
 }
+
+/// Runs `bench` with a one-second window against `laptop`, which answers
+/// each request at once, reporting `laptop_cpu_us` for each usage request in
+/// turn. With `notify`, a `tether notify` crosses the link inside the window.
+fn bench(
+    sandbox: &Sandbox,
+    laptop: &mut Laptop,
+    laptop_cpu_us: [u64; 2],
+    notify: bool,
+) -> std::process::Output {
+    let bench = {
+        let mut cmd = sandbox.tether(&["bench", "--window", "1"]);
+        cmd.env("XDG_RUNTIME_DIR", sandbox.dir.join("run"));
+        thread::spawn(move || cmd.output().unwrap())
+    };
+    let mut usages = laptop_cpu_us.into_iter();
+    while !bench.is_finished() {
+        let Ok(line) = laptop.from_relay.recv_timeout(Duration::from_millis(100)) else {
+            continue;
+        };
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        match request["type"].as_str() {
+            Some("usage") => {
+                laptop.ack(serde_json::json!({
+                    "id": request["id"],
+                    "laptop_cpu_us": usages.next().expect("more than two usage requests"),
+                }));
+                if notify && usages.len() == 1 {
+                    let mut cmd = sandbox.tether(&["notify", "build finished"]);
+                    cmd.env("XDG_RUNTIME_DIR", sandbox.dir.join("run"));
+                    thread::spawn(move || cmd.output().unwrap());
+                }
+            }
+            Some("notify") => laptop.ack(serde_json::json!({ "id": request["id"] })),
+            Some("ping") => laptop.ack(serde_json::json!({ "id": request["id"] })),
+            other => panic!("unexpected request {other:?}"),
+        }
+    }
+    bench.join().unwrap()
+}
+
+#[test]
+fn bench_prints_each_budget_with_its_measure_and_passes_an_idle_link() {
+    let sandbox = sandbox("relay-bench");
+    let mut laptop = Laptop::connect(&sandbox, "mac");
+    let out = bench(&sandbox, &mut laptop, [5_000, 5_000], false);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    let lines: Vec<&str> = report.lines().collect();
+    let names = ["round trip", "laptop cpu", "server cpu", "idle messages"];
+    assert_eq!(lines.len(), names.len(), "{report}");
+    for (line, name) in lines.iter().zip(names) {
+        assert!(line.starts_with(name), "{report}");
+        assert!(line.contains("budget"), "{report}");
+        assert!(line.ends_with(" ok"), "{report}");
+    }
+    assert!(lines[1].contains("0.00% idle"), "{report}");
+    assert!(lines[3].contains(" 0 B a minute"), "{report}");
+    laptop.disconnect();
+}
+
+#[test]
+fn bench_fails_when_a_budget_is_over() {
+    let sandbox = sandbox("relay-bench-busy");
+    let mut laptop = Laptop::connect(&sandbox, "mac");
+    // A whole second of CPU over a one-second window.
+    let out = bench(&sandbox, &mut laptop, [0, 1_000_000], false);
+    assert_eq!(out.status.code(), Some(1));
+    let report = stdout(&out);
+    let laptop_cpu = report.lines().nth(1).unwrap();
+    assert!(laptop_cpu.starts_with("laptop cpu"), "{report}");
+    assert!(laptop_cpu.ends_with(" FAIL"), "{report}");
+    assert_eq!(stderr(&out), "tether: 1 of 4 budgets failed\n");
+    laptop.disconnect();
+}
+
+#[test]
+fn bench_counts_tethers_messages_that_cross_an_idle_link() {
+    let sandbox = sandbox("relay-bench-chatter");
+    let mut laptop = Laptop::connect(&sandbox, "mac");
+    let out = bench(&sandbox, &mut laptop, [0, 0], true);
+    assert_eq!(out.status.code(), Some(1));
+    let report = stdout(&out);
+    let messages = report.lines().nth(3).unwrap();
+    assert!(messages.starts_with("idle messages"), "{report}");
+    assert!(messages.ends_with(" FAIL"), "{report}");
+    laptop.disconnect();
+}
+
+#[test]
+fn bench_with_no_laptop_exits_1_and_says_so() {
+    let sandbox = sandbox("relay-bench-none");
+    let out = run(&sandbox, &["bench"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stderr(&out), "tether: no laptop connected\n");
+}

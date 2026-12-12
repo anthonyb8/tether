@@ -421,3 +421,45 @@ fn stopping_connect_stops_its_ssh() {
         "the proxy port is still held"
     );
 }
+
+#[test]
+fn connect_answers_benchs_ping_and_reports_its_cpu_time() {
+    let sandbox = Sandbox::new("connect-bench");
+    let acks = sandbox.dir.join("acks");
+    // An ssh whose relay sends bench's two requests, records the acks, then
+    // drops.
+    sandbox.fake(
+        "ssh",
+        &format!(
+            r#"echo '{{"id":1,"type":"ping"}}'
+read ack; echo "$ack" >> '{acks}'
+echo '{{"id":2,"type":"usage"}}'
+read ack; echo "$ack" >> '{acks}'
+exit 255"#,
+            acks = acks.display()
+        ),
+    );
+    let mut child = sandbox
+        .tether(&["connect", "--foreground"])
+        .env("TETHER_PORT", free_port().to_string())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::read_to_string(&acks).map_or(0, |a| a.lines().count()) < 2
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(50));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let acks = std::fs::read_to_string(&acks).unwrap();
+    let acks: Vec<serde_json::Value> = acks
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(acks[0], serde_json::json!({ "id": 1 }));
+    assert_eq!(acks[1]["id"], 2);
+    assert!(acks[1]["error"].is_null(), "{}", acks[1]);
+    assert!(acks[1]["laptop_cpu_us"].is_u64(), "{}", acks[1]);
+}

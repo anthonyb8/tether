@@ -2,6 +2,7 @@
 
 use std::process::{Command, Stdio};
 
+use crate::bench;
 use crate::browser;
 use crate::config::Settings;
 use crate::protocol::{Ack, Request, check_url};
@@ -20,6 +21,11 @@ pub fn handle(request: Request, settings: &Settings) -> Ack {
             Err(reason) => Ack::error(reason),
         },
         Request::Status => Ack::error("status is answered by the relay"),
+        Request::Ping => Ack::ok(),
+        Request::Usage => Ack {
+            laptop_cpu_us: bench::cpu_us(),
+            ..Ack::ok()
+        },
     }
 }
 

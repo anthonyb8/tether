@@ -63,6 +63,12 @@ pub enum Command {
     },
     /// Show whether a laptop is connected, from where and since when
     Status,
+    /// Measure the link to the connected laptop against tether's performance budgets
+    Bench {
+        /// Seconds to measure idle use over; longer gives steadier numbers
+        #[arg(long, default_value_t = 10)]
+        window: u64,
+    },
     /// Open a browser on the laptop whose localhost is the server's
     Browser {
         /// The server's SSH host (default: TETHER_HOST, the config file, else "server")

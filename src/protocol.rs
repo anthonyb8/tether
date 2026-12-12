@@ -16,6 +16,11 @@ pub enum Request {
     Notify { text: String },
     /// Who is connected; answered by the relay itself.
     Status,
+    /// Answered at once, so `bench` can time a round trip.
+    Ping,
+    /// The laptop's CPU time so far, to which the relay adds its own and the
+    /// bytes it has carried, so `bench` can measure them over a window.
+    Usage,
 }
 
 /// A request on its way to the laptop.
@@ -40,6 +45,15 @@ pub struct Ack {
     pub laptop: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connected_secs: Option<u64>,
+    /// For a usage request: the CPU time `tether connect` on the laptop and
+    /// the relay have each used, in microseconds, and the bytes the relay has
+    /// carried each way, leaving out `bench`'s own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub laptop_cpu_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_cpu_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_bytes: Option<u64>,
 }
 
 impl Ack {
@@ -49,6 +63,9 @@ impl Ack {
             error: None,
             laptop: None,
             connected_secs: None,
+            laptop_cpu_us: None,
+            relay_cpu_us: None,
+            link_bytes: None,
         }
     }
 
