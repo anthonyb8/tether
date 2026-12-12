@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod connect;
 mod laptop;
+mod link;
 mod protocol;
 mod relay;
 mod service;

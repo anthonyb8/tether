@@ -1,13 +1,15 @@
 //! `connect`: the laptop's one SSH connection to the server. It carries a
-//! SOCKS proxy whose `localhost` is the server's, and the server's relay,
-//! whose requests (open a tab, show a notification) the laptop acts on. It is
-//! kept up across sleep, network changes and server restarts.
+//! SOCKS proxy whose `localhost` is the server's, and the link to the
+//! server's relay, whose requests (open a tab, show a notification) the
+//! laptop acts on. It is kept up across sleep, network changes and server
+//! restarts.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::net::TcpListener;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,7 +17,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::Settings;
 use crate::laptop;
-use crate::protocol::Envelope;
+use crate::link::{self, Link};
 use crate::state::{self, State};
 
 /// A connection that stayed up this long was healthy, so the next drop starts
@@ -39,6 +41,7 @@ pub fn connect(host: Option<String>) -> Result<()> {
         port: settings.port,
         background: state::in_background(),
         connected_since: None,
+        upgrade: None,
     };
     let mut relay = true;
     let mut backoff = Backoff::default();
@@ -104,25 +107,50 @@ fn session(settings: &Settings, relay: Option<&str>, state: &State) -> Result<Ex
     SSH_PID.store(child.id() as i32, Ordering::SeqCst);
 
     // The proxy listening is the sign the connection is up: ssh opens it
-    // only once it has logged in.
+    // only once it has logged in. From then the relay has a few seconds to
+    // say hello; a tether from before the hello never does.
     let ended = Arc::new(AtomicBool::new(false));
+    let (said_hello, hello) = mpsc::channel::<Option<String>>();
     let watcher = {
         let ended = Arc::clone(&ended);
         let mut state = state.clone();
+        let host = settings.host.clone();
         thread::spawn(move || {
-            while !ended.load(Ordering::SeqCst) {
-                if proxy_up(state.port) {
-                    state.connected_since = Some(state::now());
-                    state::write(&state);
+            while !proxy_up(state.port) {
+                if ended.load(Ordering::SeqCst) {
                     return;
                 }
                 thread::sleep(Duration::from_millis(250));
             }
+            state.connected_since = Some(state::now());
+            state::write(&state);
+            let upgrade = match hello.recv_timeout(link::HELLO_TIMEOUT) {
+                Ok(upgrade) => upgrade,
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {
+                    let upgrade = link::mismatch(&host, "this laptop", None);
+                    eprintln!("tether: {upgrade}");
+                    state.upgrade = Some(upgrade);
+                    state::write(&state);
+                    // A hello that comes late still brings the link up.
+                    match hello.recv() {
+                        Ok(upgrade) => upgrade,
+                        Err(_) => return,
+                    }
+                }
+            };
+            if let Some(upgrade) = &upgrade {
+                eprintln!("tether: {upgrade}");
+            }
+            state.upgrade = upgrade;
+            state::write(&state);
         })
     };
 
     if relay.is_some() {
-        serve(&mut child, settings)?;
+        serve(&mut child, settings, said_hello);
+    } else {
+        drop(said_hello);
     }
     let status = child.wait()?;
     SSH_PID.store(0, Ordering::SeqCst);
@@ -131,26 +159,38 @@ fn session(settings: &Settings, relay: Option<&str>, state: &State) -> Result<Ex
     Ok(status)
 }
 
-/// Acts on each request the server's relay sends until the connection ends.
-fn serve(child: &mut Child, settings: &Settings) -> Result<()> {
+/// Opens the link to the server's relay, and acts on each request it sends
+/// until the connection ends. Tells `said_hello` once the relay has said
+/// hello: `None` when the link is up, else why not.
+fn serve(child: &mut Child, settings: &Settings, said_hello: Sender<Option<String>>) {
     let mut to_server = child.stdin.take().unwrap();
-    let from_server = BufReader::new(child.stdout.take().unwrap());
-    for line in from_server.lines() {
-        let Ok(line) = line else { break };
-        // Anything else on stdout, such as a shell profile's greeting, is not
-        // for tether.
-        let Ok(envelope) = serde_json::from_str::<Envelope>(&line) else {
-            continue;
-        };
-        let mut ack = laptop::handle(envelope.request, settings);
-        ack.id = Some(envelope.id);
-        let sent = writeln!(to_server, "{}", serde_json::to_string(&ack)?)
-            .and_then(|()| to_server.flush());
-        if sent.is_err() {
-            break;
-        }
+    let mut from_server = BufReader::new(child.stdout.take().unwrap());
+    // ssh passes this on once it has logged in.
+    if writeln!(to_server, "{}", link::hello())
+        .and_then(|()| to_server.flush())
+        .is_err()
+    {
+        return;
     }
-    Ok(())
+    let Ok(Some(version)) = link::read_hello(&mut from_server) else {
+        return;
+    };
+    if version != link::VERSION {
+        let _ = said_hello.send(Some(link::mismatch(
+            &settings.host,
+            "this laptop",
+            Some(version),
+        )));
+        // Keep reading, so the relay never blocks writing to a laptop that
+        // will not answer.
+        let _ = io::copy(&mut from_server, &mut io::sink());
+        return;
+    }
+    let _ = said_hello.send(None);
+    let settings = settings.clone();
+    Link::start("laptop", to_server).serve(from_server, move |request| {
+        laptop::handle(request, &settings)
+    });
 }
 
 /// Makes a signal that ends connect (Ctrl-C, a closed terminal, kill, the

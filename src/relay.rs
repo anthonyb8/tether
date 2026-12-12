@@ -3,32 +3,30 @@
 //!
 //! The relay owns a Unix socket only this user can open. Each connection to
 //! it carries one [`Request`] line and gets one [`Ack`] line back. The relay
-//! answers a status request itself and forwards the rest to the laptop on
-//! stdout, matching the laptop's acks on stdin back by id.
+//! answers a status request itself and forwards the rest to the laptop over
+//! the link on its stdin and stdout.
 
-use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 use crate::config;
-use crate::protocol::{Ack, Envelope, Request, check_url};
+use crate::link::{self, Failed, Link};
+use crate::protocol::{Ack, Request, check_url};
 
-/// How long the relay waits for the laptop to act on a request.
-const LAPTOP_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often a replaced relay checks whether the socket is free to take back.
 const RECLAIM_EVERY: Duration = Duration::from_secs(1);
-/// How long a command waits for the relay, a little over the laptop's budget.
-const RELAY_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a command and the relay wait on each other, beyond what the
+/// laptop has to answer.
+const RELAY_MARGIN: Duration = Duration::from_secs(1);
 
 /// `tether.sock` in tether's runtime directory.
 pub fn socket_path() -> Result<PathBuf> {
@@ -44,16 +42,45 @@ pub fn relay(laptop: String) -> Result<()> {
         .mode(0o700)
         .create(dir)
         .with_context(|| format!("could not create {}", dir.display()))?;
+
+    let mut stdout = io::stdout();
+    writeln!(stdout, "{}", link::hello())?;
+    stdout.flush()?;
+    // The laptop's hello, read on a thread so that a laptop whose tether
+    // predates it, and so sends none, is given up on.
+    let (hellos, hello) = mpsc::channel();
+    thread::spawn(move || {
+        let mut stdin = BufReader::new(io::stdin());
+        let version = link::read_hello(&mut stdin);
+        let _ = hellos.send((version, stdin));
+    });
+    let (link, upgrade, stdin) = match hello.recv_timeout(link::HELLO_TIMEOUT) {
+        Ok((Ok(Some(link::VERSION)), stdin)) => {
+            (Some(Link::start("relay", stdout)), None, Some(stdin))
+        }
+        Ok((Ok(Some(version)), stdin)) => (
+            None,
+            Some(link::mismatch(&laptop, "this server", Some(version))),
+            Some(stdin),
+        ),
+        // The laptop left before saying hello.
+        Ok((Ok(None) | Err(_), _)) => return Ok(()),
+        // The thread still holds stdin, and gives it back at the end.
+        Err(_) => (
+            None,
+            Some(link::mismatch(&laptop, "this server", None)),
+            None,
+        ),
+    };
+
     // A newer relay replaces an older one, so the laptop that connected last
     // gets the tabs. The older relay keeps running for its laptop's proxy and
     // takes the socket back once the newer one has gone.
     let relay = Arc::new(Relay {
         laptop,
         since: Instant::now(),
-        stdout: Mutex::new(io::stdout()),
-        waiting: Mutex::new(HashMap::new()),
-        next_id: Mutex::new(0),
-        link_bytes: AtomicU64::new(0),
+        link,
+        upgrade,
         socket: path.clone(),
         inode: AtomicU64::new(0),
     });
@@ -78,19 +105,19 @@ pub fn relay(laptop: String) -> Result<()> {
         }
     });
 
-    // The laptop's acks, until it goes away.
-    for line in io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
-        let ack = serde_json::from_str::<Ack>(&line).ok();
-        let waiter = ack
-            .as_ref()
-            .and_then(|ack| ack.id)
-            .and_then(|id| relay.waiting.lock().unwrap().remove(&id));
-        if !waiter.as_ref().is_some_and(|waiter| waiter.bench) {
-            relay.count(&line);
+    // Until the laptop goes away. Without the link, the relay stays for the
+    // ssh session it runs in, which carries the laptop's proxy.
+    match (&relay.link, stdin) {
+        (Some(link), Some(stdin)) => link.serve(stdin, |_| {
+            Ack::error("the server does not take requests from the laptop")
+        }),
+        (_, Some(mut stdin)) => {
+            let _ = io::copy(&mut stdin, &mut io::sink());
         }
-        if let (Some(waiter), Some(ack)) = (waiter, ack) {
-            let _ = waiter.ack.send(ack);
+        (_, None) => {
+            if let Ok((_, mut stdin)) = hello.recv() {
+                let _ = io::copy(&mut stdin, &mut io::sink());
+            }
         }
     }
 
@@ -104,21 +131,14 @@ pub fn relay(laptop: String) -> Result<()> {
 struct Relay {
     laptop: String,
     since: Instant,
-    stdout: Mutex<io::Stdout>,
-    waiting: Mutex<HashMap<u64, Waiter>>,
-    next_id: Mutex<u64>,
-    /// Bytes carried to and from the laptop, leaving out `bench`'s own.
-    link_bytes: AtomicU64,
+    /// `None` when the laptop's tether cannot talk to this one.
+    link: Option<Arc<Link>>,
+    /// Why there is no link, naming the side to upgrade.
+    upgrade: Option<String>,
     socket: PathBuf,
     /// The inode of the socket this relay last bound, to tell it from a
     /// newer relay's.
     inode: AtomicU64,
-}
-
-/// A request forwarded to the laptop, waiting for its ack.
-struct Waiter {
-    ack: Sender<Ack>,
-    bench: bool,
 }
 
 impl Relay {
@@ -141,7 +161,7 @@ impl Relay {
     }
 
     fn serve(&self, stream: UnixStream) {
-        let _ = stream.set_read_timeout(Some(RELAY_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(RELAY_MARGIN));
         let mut line = String::new();
         let Ok(mut writer) = stream.try_clone() else {
             return;
@@ -161,52 +181,28 @@ impl Relay {
             return Ack {
                 laptop: Some(self.laptop.clone()),
                 connected_secs: Some(self.since.elapsed().as_secs()),
+                upgrade: self.upgrade.clone(),
                 ..Ack::ok()
             };
         }
-        let id = {
-            let mut next = self.next_id.lock().unwrap();
-            *next += 1;
-            *next
+        let Some(link) = &self.link else {
+            return Ack::error(self.upgrade.clone().unwrap_or_default());
         };
-        // `bench`'s own requests are left out of the link's byte count, so
-        // they do not count as the traffic they measure.
-        let bench = matches!(request, Request::Ping | Request::Usage);
         let usage = request == Request::Usage;
-        let (tx, rx) = mpsc::channel();
-        self.waiting
-            .lock()
-            .unwrap()
-            .insert(id, Waiter { ack: tx, bench });
-        let line = serde_json::to_string(&Envelope { id, request }).unwrap();
-        if !bench {
-            self.count(&line);
-        }
-        let sent = {
-            let mut out = self.stdout.lock().unwrap();
-            writeln!(out, "{line}").and_then(|()| out.flush())
+        let ack = match link.request(request) {
+            Ok(ack) => ack,
+            Err(Failed::NoAnswer) => Ack::error("the laptop did not answer"),
+            Err(Failed::Closed) => Ack::error("the laptop is no longer connected"),
+            Err(Failed::TooLarge) => Ack::error("the request is too large to send"),
         };
-        let ack = match sent {
-            Ok(()) => rx
-                .recv_timeout(LAPTOP_TIMEOUT)
-                .unwrap_or_else(|_| Ack::error("the laptop did not answer")),
-            Err(_) => Ack::error("the laptop is no longer connected"),
-        };
-        self.waiting.lock().unwrap().remove(&id);
         if usage && ack.error.is_none() {
             return Ack {
                 relay_cpu_us: crate::bench::cpu_us(),
-                link_bytes: Some(self.link_bytes.load(Ordering::SeqCst)),
+                link_bytes: Some(link.bytes()),
                 ..ack
             };
         }
         ack
-    }
-
-    /// Adds a line and its newline to the bytes carried on the link.
-    fn count(&self, line: &str) {
-        self.link_bytes
-            .fetch_add(line.len() as u64 + 1, Ordering::SeqCst);
     }
 }
 
@@ -226,7 +222,7 @@ pub fn ask(request: &Request) -> Result<Option<Ack>> {
         }
         Err(err) => return Err(err).with_context(|| format!("could not reach {}", path.display())),
     };
-    stream.set_read_timeout(Some(RELAY_TIMEOUT))?;
+    stream.set_read_timeout(Some(request.timeout() + RELAY_MARGIN))?;
     writeln!(&stream, "{}", serde_json::to_string(request)?)?;
     let mut line = String::new();
     BufReader::new(&stream)
@@ -268,6 +264,9 @@ pub fn status() -> Result<()> {
         let laptop = ack.laptop.unwrap_or_else(|| "a laptop".into());
         let since = ack.connected_secs.unwrap_or(0);
         println!("connected: {laptop}, for {}", duration(since));
+        if let Some(upgrade) = ack.upgrade {
+            println!("{upgrade}");
+        }
         return Ok(());
     }
     crate::state::status()

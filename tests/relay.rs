@@ -4,24 +4,27 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::wire::{self, Ack, Message, Request};
 use common::{Sandbox, stderr, stdout};
 
 struct Laptop {
     relay: Child,
     to_relay: ChildStdin,
-    /// Each line the relay forwards, read on a thread so a request that never
-    /// arrives fails the test rather than hanging it.
-    from_relay: Receiver<String>,
+    /// Each request the relay forwards, with its id, read on a thread so a
+    /// request that never arrives fails the test rather than hanging it.
+    from_relay: Receiver<(u64, Request)>,
 }
 
 impl Laptop {
-    fn connect(sandbox: &Sandbox, name: &str) -> Laptop {
+    /// A laptop whose tether says `hello`, as the current one does, or none,
+    /// as one from before the hello.
+    fn start(sandbox: &Sandbox, name: &str, hello: Option<&str>) -> Laptop {
         let mut relay = sandbox
             .tether(&["relay", "--from", name])
             .env("XDG_RUNTIME_DIR", sandbox.dir.join("run"))
@@ -29,43 +32,61 @@ impl Laptop {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let (lines, from_relay) = mpsc::channel();
-        let stdout = BufReader::new(relay.stdout.take().unwrap());
+        let mut to_relay = relay.stdin.take().unwrap();
+        let mut stdout = BufReader::new(relay.stdout.take().unwrap());
+        wire::expect_hello(&mut stdout);
+        if let Some(hello) = hello {
+            writeln!(to_relay, "{hello}").unwrap();
+        }
+        let (requests, from_relay) = mpsc::channel();
         thread::spawn(move || {
-            for line in stdout.lines().map_while(Result::ok) {
-                let _ = lines.send(line);
+            while let Some(message) = wire::read(&mut stdout) {
+                if let Message::Request { id, request } = message {
+                    let _ = requests.send((id, request));
+                }
             }
         });
-        let laptop = Laptop {
-            to_relay: relay.stdin.take().unwrap(),
+        Laptop {
+            to_relay,
             from_relay,
             relay,
-        };
+        }
+    }
+
+    fn connect(sandbox: &Sandbox, name: &str) -> Laptop {
+        let laptop = Laptop::start(sandbox, name, Some(wire::HELLO));
         wait_for(|| status(sandbox).contains(name));
         laptop
     }
 
     /// Reads the next request the relay forwards, as the laptop would.
-    fn next_request(&mut self) -> serde_json::Value {
-        let line = self
-            .from_relay
+    fn next_request(&mut self) -> (u64, Request) {
+        self.from_relay
             .recv_timeout(Duration::from_secs(5))
-            .expect("no request reached this laptop");
-        serde_json::from_str(&line).unwrap()
+            .expect("no request reached this laptop")
     }
 
     fn has_no_request(&self) -> bool {
         self.from_relay.try_recv().is_err()
     }
 
-    fn ack(&mut self, ack: serde_json::Value) {
-        writeln!(self.to_relay, "{ack}").unwrap();
+    fn ack(&mut self, id: u64, ack: Ack) {
+        self.to_relay
+            .write_all(&wire::frame(&Message::Ack { id, ack }))
+            .unwrap();
     }
 
     /// The laptop going away closes the relay's stdin.
     fn disconnect(mut self) {
         drop(self.to_relay);
         self.relay.wait().unwrap();
+    }
+}
+
+fn failed(reason: &str) -> Ack {
+    Ack {
+        error: Some(reason.into()),
+        ..Ack::default()
     }
 }
 
@@ -106,10 +127,14 @@ fn open_reaches_the_laptop_and_exits_0_on_its_ack() {
         cmd.env("XDG_RUNTIME_DIR", sandbox_dir.join("run"));
         thread::spawn(move || cmd.output().unwrap())
     };
-    let request = laptop.next_request();
-    assert_eq!(request["type"], "open");
-    assert_eq!(request["url"], "http://localhost:5173/");
-    laptop.ack(serde_json::json!({ "id": request["id"] }));
+    let (id, request) = laptop.next_request();
+    assert_eq!(
+        request,
+        Request::Open {
+            url: "http://localhost:5173/".into()
+        }
+    );
+    laptop.ack(id, Ack::default());
 
     let out = open.join().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
@@ -125,8 +150,8 @@ fn open_reports_the_laptops_reason_when_it_fails() {
         cmd.env("XDG_RUNTIME_DIR", sandbox.dir.join("run"));
         thread::spawn(move || cmd.output().unwrap())
     };
-    let request = laptop.next_request();
-    laptop.ack(serde_json::json!({ "id": request["id"], "error": "no browser installed" }));
+    let (id, _) = laptop.next_request();
+    laptop.ack(id, failed("no browser installed"));
     let out = open.join().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stderr(&out), "tether: no browser installed\n");
@@ -197,9 +222,9 @@ fn open_on(sandbox: &Sandbox, laptop: &mut Laptop, url: &str) {
         cmd.env("XDG_RUNTIME_DIR", sandbox.dir.join("run"));
         thread::spawn(move || cmd.output().unwrap())
     };
-    let request = laptop.next_request();
-    assert_eq!(request["url"], url);
-    laptop.ack(serde_json::json!({ "id": request["id"] }));
+    let (id, request) = laptop.next_request();
+    assert_eq!(request, Request::Open { url: url.into() });
+    laptop.ack(id, Ack::default());
     let out = open.join().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
 }
@@ -213,10 +238,14 @@ fn notify_sends_its_words_as_one_message() {
         cmd.env("XDG_RUNTIME_DIR", sandbox.dir.join("run"));
         thread::spawn(move || cmd.output().unwrap())
     };
-    let request = laptop.next_request();
-    assert_eq!(request["type"], "notify");
-    assert_eq!(request["text"], "build finished: ok");
-    laptop.ack(serde_json::json!({ "id": request["id"] }));
+    let (id, request) = laptop.next_request();
+    assert_eq!(
+        request,
+        Request::Notify {
+            text: "build finished: ok".into()
+        }
+    );
+    laptop.ack(id, Ack::default());
     let out = notify.join().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     laptop.disconnect();
@@ -238,24 +267,25 @@ fn bench(
     };
     let mut usages = laptop_cpu_us.into_iter();
     while !bench.is_finished() {
-        let Ok(line) = laptop.from_relay.recv_timeout(Duration::from_millis(100)) else {
+        let Ok((id, request)) = laptop.from_relay.recv_timeout(Duration::from_millis(100)) else {
             continue;
         };
-        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-        match request["type"].as_str() {
-            Some("usage") => {
-                laptop.ack(serde_json::json!({
-                    "id": request["id"],
-                    "laptop_cpu_us": usages.next().expect("more than two usage requests"),
-                }));
+        match request {
+            Request::Usage => {
+                laptop.ack(
+                    id,
+                    Ack {
+                        laptop_cpu_us: Some(usages.next().expect("more than two usage requests")),
+                        ..Ack::default()
+                    },
+                );
                 if notify && usages.len() == 1 {
                     let mut cmd = sandbox.tether(&["notify", "build finished"]);
                     cmd.env("XDG_RUNTIME_DIR", sandbox.dir.join("run"));
                     thread::spawn(move || cmd.output().unwrap());
                 }
             }
-            Some("notify") => laptop.ack(serde_json::json!({ "id": request["id"] })),
-            Some("ping") => laptop.ack(serde_json::json!({ "id": request["id"] })),
+            Request::Notify { .. } | Request::Ping => laptop.ack(id, Ack::default()),
             other => panic!("unexpected request {other:?}"),
         }
     }
@@ -316,4 +346,49 @@ fn bench_with_no_laptop_exits_1_and_says_so() {
     let out = run(&sandbox, &["bench"]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stderr(&out), "tether: no laptop connected\n");
+}
+
+/// Starts a relay for a laptop whose tether says `hello`, or none, which
+/// cannot talk to this one, and checks the relay stays for the laptop's
+/// proxy while `status` names `upgrade` as the side to upgrade and `open`
+/// fails with the same reason.
+fn mismatched(test: &str, hello: Option<&str>, upgrade: &str) {
+    let sandbox = sandbox(test);
+    let mut laptop = Laptop::start(&sandbox, "mac", hello);
+    // Given up on after a few seconds without a hello.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !status(&sandbox).contains("mac") {
+        assert!(Instant::now() < deadline, "timed out");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let out = run(&sandbox, &["status"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    let lines: Vec<&str> = report.lines().collect();
+    assert!(lines[0].starts_with("connected: mac, for "), "{report}");
+    assert!(
+        lines[1].ends_with(&format!("upgrade tether on {upgrade}")),
+        "{report}"
+    );
+
+    let out = run(&sandbox, &["open", "http://localhost:5173/"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stderr(&out), format!("tether: {}\n", lines[1]));
+    assert!(laptop.has_no_request());
+    assert!(laptop.relay.try_wait().unwrap().is_none(), "the relay left");
+    laptop.disconnect();
+}
+
+#[test]
+fn a_laptop_with_an_older_tether_keeps_its_relay_and_status_names_it() {
+    mismatched("relay-old-laptop", None, "mac");
+}
+
+#[test]
+fn a_laptop_with_a_newer_tether_keeps_its_relay_and_status_names_the_server() {
+    mismatched(
+        "relay-new-laptop",
+        Some(r#"{"type":"hello","version":3}"#),
+        "this server",
+    );
 }

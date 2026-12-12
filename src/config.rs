@@ -21,7 +21,7 @@ pub struct File {
     pub browser: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub host: String,
     pub port: u16,

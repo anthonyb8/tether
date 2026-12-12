@@ -69,9 +69,11 @@ tether bench                        # measures the link against tether's budgets
 Notifications use `notify-send` on Linux (from libnotify) and `osascript` on macOS.
 `open` takes only http and https URLs and waits up to 2 seconds for the laptop to confirm, so it works as `BROWSER="tether open"` and a caller can fall back when it exits 1 with `tether: no browser connected`.
 `connect` runs `tether relay` on the server over the same SSH connection, so the server needs tether installed too; without it, `connect` keeps the proxy and says so.
+The laptop and the server talk over that connection in binary frames, either side can start a request, and small messages such as a tab to open go ahead of large transfers.
+Both sides need the same release of tether: when one is older, `connect` keeps the proxy, tabs and notifications stay off, and `tether status` on either side names the one to upgrade.
+Set `TETHER_DEBUG=1` before `tether connect --foreground` to print every frame the laptop sends and receives to stderr.
 When several laptops connect, the most recent gets the tabs, and the one before takes over again when it leaves.
 `bench` takes about 10 seconds, or `--window <secs>` plus a moment, and prints one line per budget with what it measured: the round trip to the laptop (median under 100 ms), idle CPU of `tether connect` on the laptop and of the relay on the server (each under 0.5%), and tether's own messages on the idle link (under 1024 B a minute; ssh's keepalives are not counted).
-Both sides need a tether that has `bench`.
 
 ## Share a port with your phone
 

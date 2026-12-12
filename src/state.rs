@@ -21,6 +21,9 @@ pub struct State {
     /// Seconds since the Unix epoch at which the proxy came up, while it is
     /// up.
     pub connected_since: Option<u64>,
+    /// While the server's tether cannot talk to this one, why, naming the
+    /// side to upgrade; the proxy works all the same.
+    pub upgrade: Option<String>,
 }
 
 fn path() -> Result<PathBuf> {
@@ -90,6 +93,9 @@ pub fn status() -> Result<()> {
                 state.host,
                 duration(now().saturating_sub(since))
             );
+            if let Some(upgrade) = state.upgrade {
+                println!("{upgrade}");
+            }
             Ok(())
         }
         None => {

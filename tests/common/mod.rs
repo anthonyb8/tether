@@ -52,11 +52,14 @@ impl Sandbox {
             std::env::var("PATH").unwrap()
         );
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_tether"));
+        // The runtime directory too: without one, tether falls back to
+        // /run/user/<uid>, where the real relay's socket and the real
+        // connect's state live.
         cmd.args(args)
             .env("PATH", path)
             .env("HOME", &self.dir)
+            .env("XDG_RUNTIME_DIR", self.dir.join("run"))
             .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_RUNTIME_DIR")
             .env_remove("TETHER_HOST")
             .env_remove("TETHER_PORT");
         cmd
@@ -79,4 +82,74 @@ pub fn stdout(out: &Output) -> String {
 
 pub fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// The link's wire format, written out again rather than taken from the
+/// crate, so a change to a frame or a message that is not made here on
+/// purpose fails the tests that speak it.
+pub mod wire {
+    use std::io::{BufRead, Read};
+
+    use serde::{Deserialize, Serialize};
+
+    pub const HELLO: &str = r#"{"type":"hello","version":2}"#;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Request {
+        Open { url: String },
+        Notify { text: String },
+        Status,
+        Ping,
+        Usage,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Ack {
+        pub error: Option<String>,
+        pub laptop: Option<String>,
+        pub connected_secs: Option<u64>,
+        pub laptop_cpu_us: Option<u64>,
+        pub relay_cpu_us: Option<u64>,
+        pub link_bytes: Option<u64>,
+        pub upgrade: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Message {
+        Request { id: u64, request: Request },
+        Ack { id: u64, ack: Ack },
+    }
+
+    /// A small message as one frame on the control stream.
+    pub fn frame(message: &Message) -> Vec<u8> {
+        let payload = postcard::to_allocvec(message).unwrap();
+        let mut frame = vec![0];
+        frame.extend((payload.len() as u32).to_be_bytes());
+        frame.extend(payload);
+        frame
+    }
+
+    /// The next whole message, joining its chunks, or `None` when the
+    /// stream ends first.
+    pub fn read(reader: &mut impl Read) -> Option<Message> {
+        let mut payload = Vec::new();
+        loop {
+            let mut head = [0u8; 5];
+            reader.read_exact(&mut head).ok()?;
+            let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            let start = payload.len();
+            payload.resize(start + len, 0);
+            reader.read_exact(&mut payload[start..]).ok()?;
+            if head[0] & 0x80 == 0 {
+                return Some(postcard::from_bytes(&payload).unwrap());
+            }
+        }
+    }
+
+    /// Reads the hello line a side opens with, and checks it.
+    pub fn expect_hello(reader: &mut impl BufRead) {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), HELLO);
+    }
 }
