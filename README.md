@@ -70,12 +70,33 @@ Notifications use `notify-send` on Linux (from libnotify) and `osascript` on mac
 `open` takes only http and https URLs and waits up to 2 seconds for the laptop to confirm, so it works as `BROWSER="tether open"` and a caller can fall back when it exits 1 with `tether: no browser connected`.
 `connect` runs `tether relay` on the server over the same SSH connection, so the server needs tether installed too; without it, `connect` keeps the proxy and says so.
 The laptop and the server talk over that connection in binary frames, either side can start a request, and small messages such as a tab to open go ahead of large transfers.
-Both sides need the same release of tether: when one is older, `connect` keeps the proxy, tabs and notifications stay off, and `tether status` on either side names the one to upgrade.
+Both sides need the same release of tether: when one is older, `connect` keeps the proxy, tabs, notifications and the clipboard stay off, and `tether status` on either side names the one to upgrade.
 Set `TETHER_DEBUG=1` before `tether connect --foreground` to print every frame the laptop sends and receives to stderr.
 Several laptops can be connected at once, and `tether status` lists each, the most recent first.
 The most recent gets the tabs and notifications, and the one before takes over again when it leaves.
 On the server one `tether hub` serves every connected laptop: the first laptop's relay starts it as a systemd user service started by its socket (`tether-hub.socket` and `tether-hub.service` in `~/.config/systemd/user`), or as a plain process where there is no user systemd, and it exits a moment after the last laptop leaves.
 `bench` takes about 10 seconds, or `--window <secs>` plus a moment, and prints one line per budget with what it measured for the most recent laptop: the round trip to it (median under 100 ms), idle CPU of `tether connect` on the laptop and of tether on the server, the hub and that laptop's relay together (each under 0.5%), and tether's own messages on the idle link (under 1024 B a minute; ssh's keepalives are not counted).
+
+## Share the clipboard
+
+Text copied on one connected machine pastes on every other, with nothing to run:
+
+```sh
+tether clipboard pause    # copies stay on this machine, and others' stay off it
+tether clipboard resume   # shares the clipboard again
+tether clipboard status   # shared, paused, or off and why
+```
+
+`tether connect` watches the clipboard through the Wayland data-control protocol, which KDE Plasma and wlroots desktops such as sway offer, and sends each copy to the server.
+The server's `tether hub` keeps the newest copy and sends it to every other connected machine, which puts it on its own clipboard.
+A machine that connects gets the newest copy too.
+When two machines copy at once, the later copy wins on every machine, and a copy that arrives is never sent back.
+A copy a password manager marks secret, as KeePassXC does, never leaves the machine it was copied on.
+Text over 1 KB is compressed on the way.
+A pause lasts until `tether clipboard resume` or the end of the login.
+Only text is shared for now, and only on Linux with Wayland: on macOS, and under X11, the clipboard stays off.
+On a Wayland desktop without data-control, such as GNOME, it stays off too, and `status` says so; restart `tether connect` after switching to a desktop that has it.
+A `tether connect` started before the desktop waits for it, and shares the clipboard once it is up.
 
 ## Share a port with your phone
 

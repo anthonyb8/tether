@@ -28,6 +28,10 @@ jobs:
           fi
 
       - run: rustup component add rustfmt clippy
+      # A headless sway and wl-clipboard, so the clipboard tests drive the
+      # real data-control protocol; elsewhere they skip.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y sway wl-clipboard
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked

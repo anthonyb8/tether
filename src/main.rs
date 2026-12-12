@@ -1,6 +1,7 @@
 mod bench;
 mod browser;
 mod cli;
+mod clipboard;
 mod config;
 mod connect;
 mod hub;
@@ -13,13 +14,15 @@ mod share;
 mod spawn;
 mod state;
 mod tailscale;
+#[cfg(target_os = "linux")]
+mod wayland;
 
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
 
-use cli::{Cli, Command};
+use cli::{Cli, ClipboardAction, Command};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -42,6 +45,11 @@ fn main() -> ExitCode {
         Command::Bench { window } => bench::bench(Duration::from_secs(window)),
         Command::Browser { host } => browser::browser(host),
         Command::Notify { text } => relay::notify(text.join(" ")),
+        Command::Clipboard { action } => match action {
+            ClipboardAction::Pause => clipboard::pause(),
+            ClipboardAction::Resume => clipboard::resume(),
+            ClipboardAction::Status => clipboard::status(),
+        },
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

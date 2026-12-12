@@ -11,6 +11,10 @@
 //!   the link's frames ([`crate::link`]) until the relay leaves, so either can
 //!   send the other requests.
 //!
+//! It also holds the shared clipboard's current item: what a laptop copies
+//! comes here, and when it is newer than the item held, it replaces it and
+//! goes on to every other connected laptop ([`crate::clipboard`]).
+//!
 //! In production it runs as a systemd user service, started on demand by its
 //! socket, which the first relay sets up. Without systemd it is started by the
 //! relay as a detached process, and binds the socket itself. Either way it
@@ -31,7 +35,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::link::{Failed, Link};
-use crate::protocol::{Ack, Request};
+use crate::protocol::{Ack, Clip, Request};
 use crate::{config, service, spawn};
 
 /// How long a command and the hub wait on each other, beyond what the
@@ -85,6 +89,7 @@ pub fn hub() -> Result<()> {
         laptops: Mutex::new(Vec::new()),
         changed: Condvar::new(),
         binary: Binary::now(),
+        clipboard: Mutex::new(None),
     });
     let serving = Arc::clone(&hub);
     thread::spawn(move || {
@@ -169,6 +174,9 @@ struct Hub {
     changed: Condvar,
     /// The tether binary this hub started from.
     binary: Option<Binary>,
+    /// The newest item copied on any laptop, only the one, which a laptop
+    /// gets as it joins.
+    clipboard: Mutex<Option<Clip>>,
 }
 
 /// Which file a tether binary is, to notice when an upgrade replaces it.
@@ -259,7 +267,7 @@ impl Hub {
 
     /// Serves a relay's link until it leaves.
     fn join(
-        &self,
+        self: &Arc<Self>,
         name: String,
         since: Instant,
         upgrade: Option<String>,
@@ -280,15 +288,56 @@ impl Hub {
             laptops.sort_by_key(|laptop| laptop.since);
         }
         self.changed.notify_all();
-        link.serve(reader, |request| match request {
+        // The current item, so a machine that connects pastes what was last
+        // copied, and its clock moves past that item's stamp before it makes
+        // a copy of its own. On a thread, as the ack comes back through the
+        // serving below; a copy that races it is the newer, and the laptop
+        // keeps whichever is.
+        if let Some(clip) = self.clipboard.lock().unwrap().clone() {
+            let link = Arc::clone(&link);
+            thread::spawn(move || link.request(Request::Clipboard { clip }));
+        }
+        let (hub, from) = (Arc::clone(self), Arc::clone(&link));
+        link.serve(reader, move |request| match request {
             Request::Ping => Ack::ok(),
-            _ => Ack::error("the server does not take requests from the laptop"),
+            Request::Clipboard { clip } => hub.copied(&from, clip),
+            _ => Ack::error("the server does not take this request from the laptop"),
         });
         self.laptops
             .lock()
             .unwrap()
             .retain(|laptop| !Arc::ptr_eq(&laptop.link, &link));
         self.changed.notify_all();
+    }
+
+    /// A laptop, the one on `from`, copied `clip`. Unless an item at least as
+    /// new is held, which is then on its way to that laptop already, it is
+    /// kept and sent to every other laptop.
+    fn copied(&self, from: &Arc<Link>, clip: Clip) -> Ack {
+        {
+            let mut current = self.clipboard.lock().unwrap();
+            if current
+                .as_ref()
+                .is_some_and(|held| held.key() >= clip.key())
+            {
+                return Ack::ok();
+            }
+            *current = Some(clip.clone());
+        }
+        let others: Vec<Arc<Link>> = self
+            .laptops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|laptop| !Arc::ptr_eq(&laptop.link, from))
+            .map(|laptop| Arc::clone(&laptop.link))
+            .collect();
+        // Each on a thread of its own, so a slow laptop holds up no other.
+        for link in others {
+            let clip = clip.clone();
+            thread::spawn(move || link.request(Request::Clipboard { clip }));
+        }
+        Ack::ok()
     }
 
     /// One ack per connected laptop, the newest first.

@@ -65,11 +65,14 @@ impl Sandbox {
         let mut cmd = Command::new(exe);
         // The runtime directory too: without one, tether falls back to
         // /run/user/<uid>, where the real relay's socket and the real
-        // connect's state live.
+        // connect's state live. And no systemd service's id, which a test
+        // run from one inherits, so a connect is not taken for the
+        // background one, which asks the real systemd for the desktop.
         cmd.args(args)
             .env("PATH", path)
             .env("HOME", &self.dir)
             .env("XDG_RUNTIME_DIR", self.dir.join("run"))
+            .env_remove("INVOCATION_ID")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("TETHER_HOST")
             .env_remove("TETHER_PORT");
@@ -159,7 +162,11 @@ pub mod wire {
 
     use serde::{Deserialize, Serialize};
 
-    pub const HELLO: &str = r#"{"type":"hello","version":2}"#;
+    pub const HELLO: &str = r#"{"type":"hello","version":3}"#;
+
+    /// The streams, by their byte.
+    pub const CONTROL: u8 = 0;
+    pub const CLIPBOARD: u8 = 1;
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub enum Request {
@@ -168,6 +175,15 @@ pub mod wire {
         Status,
         Ping,
         Usage,
+        Clipboard { clip: Clip },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Clip {
+        pub origin: String,
+        pub stamp: u64,
+        pub packed: bool,
+        pub data: Vec<u8>,
     }
 
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,28 +203,47 @@ pub mod wire {
         Ack { id: u64, ack: Ack },
     }
 
-    /// A small message as one frame on the control stream.
+    /// A message on the control stream.
     pub fn frame(message: &Message) -> Vec<u8> {
-        let payload = postcard::to_allocvec(message).unwrap();
-        let mut frame = vec![0];
-        frame.extend((payload.len() as u32).to_be_bytes());
-        frame.extend(payload);
-        frame
+        frame_on(CONTROL, message)
     }
 
-    /// The next whole message, joining its chunks, or `None` when the
-    /// stream ends first.
-    pub fn read(reader: &mut impl Read) -> Option<Message> {
-        let mut payload = Vec::new();
-        loop {
-            let mut head = [0u8; 5];
-            reader.read_exact(&mut head).ok()?;
-            let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
-            let start = payload.len();
-            payload.resize(start + len, 0);
-            reader.read_exact(&mut payload[start..]).ok()?;
-            if head[0] & 0x80 == 0 {
-                return Some(postcard::from_bytes(&payload).unwrap());
+    /// A message on `stream`, in 64 KiB chunks as the link sends a long one.
+    pub fn frame_on(stream: u8, message: &Message) -> Vec<u8> {
+        let payload = postcard::to_allocvec(message).unwrap();
+        let chunks: Vec<&[u8]> = payload.chunks(64 * 1024).collect();
+        let mut frames = Vec::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let more = if i + 1 < chunks.len() { 0x80 } else { 0 };
+            frames.push(stream | more);
+            frames.extend((chunk.len() as u32).to_be_bytes());
+            frames.extend(*chunk);
+        }
+        frames
+    }
+
+    /// Reads whole messages off a link, joining each one's chunks apart
+    /// from those of a message on another stream sent between them.
+    #[derive(Default)]
+    pub struct Reader {
+        partial: [Vec<u8>; 3],
+    }
+
+    impl Reader {
+        /// The next whole message, or `None` when the link ends first.
+        pub fn read(&mut self, reader: &mut impl Read) -> Option<Message> {
+            loop {
+                let mut head = [0u8; 5];
+                reader.read_exact(&mut head).ok()?;
+                let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+                let payload = &mut self.partial[usize::from(head[0] & 0x7f)];
+                let start = payload.len();
+                payload.resize(start + len, 0);
+                reader.read_exact(&mut payload[start..]).ok()?;
+                if head[0] & 0x80 == 0 {
+                    let payload = std::mem::take(payload);
+                    return Some(postcard::from_bytes(&payload).unwrap());
+                }
             }
         }
     }

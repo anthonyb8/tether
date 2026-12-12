@@ -15,6 +15,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::link::Stream;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Request {
@@ -30,6 +32,9 @@ pub enum Request {
     /// bytes it has carried, and the hub its own CPU time, so `bench` can
     /// measure them over a window.
     Usage,
+    /// Something copied on a laptop: sent by that laptop to the hub, which
+    /// keeps the newest and sends it on to every other laptop.
+    Clipboard { clip: Clip },
 }
 
 impl Request {
@@ -45,6 +50,17 @@ impl Request {
             }
             // A round trip's budget is 100 ms, so a second means the link is stuck.
             Request::Ping => Duration::from_secs(1),
+            // Nobody waits on it, and a long text on a slow link takes a while.
+            Request::Clipboard { .. } => Duration::from_secs(30),
+        }
+    }
+
+    /// The stream it travels on, so a long copied text never holds up a tab
+    /// to open, nor a later image a text.
+    pub fn stream(&self) -> Stream {
+        match self {
+            Request::Clipboard { .. } => Stream::Clipboard,
+            _ => Stream::Control,
         }
     }
 
@@ -53,6 +69,42 @@ impl Request {
     /// measure.
     pub fn is_bench(&self) -> bool {
         matches!(self, Request::Ping | Request::Usage)
+    }
+}
+
+/// An item copied on one machine, on its way to the others.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clip {
+    /// The name of the machine it was copied on.
+    pub origin: String,
+    /// When it was copied, on a hybrid logical clock: milliseconds since the
+    /// Unix epoch, raised past every stamp the machine has seen, so a copy
+    /// made after another arrived beats it even when the clocks disagree.
+    pub stamp: u64,
+    /// Whether `data` is zstd-compressed.
+    pub packed: bool,
+    /// UTF-8 text.
+    pub data: Vec<u8>,
+}
+
+impl Clip {
+    /// Which of two clips is newer: the later stamp, then, for two made in
+    /// the same millisecond, the origin, so every machine picks the same one.
+    pub fn key(&self) -> (u64, &str) {
+        (self.stamp, &self.origin)
+    }
+}
+
+/// Never the text itself, so `TETHER_DEBUG` does not put what was copied,
+/// perhaps a password a manager did not mark, in a log.
+impl std::fmt::Debug for Clip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Clip")
+            .field("origin", &self.origin)
+            .field("stamp", &self.stamp)
+            .field("packed", &self.packed)
+            .field("bytes", &self.data.len())
+            .finish()
     }
 }
 

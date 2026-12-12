@@ -4,10 +4,11 @@ use std::process::{Command, Stdio};
 
 use crate::bench;
 use crate::browser;
+use crate::clipboard::Clipboard;
 use crate::config::Settings;
 use crate::protocol::{Ack, Request, check_url};
 
-pub fn handle(request: Request, settings: &Settings) -> Ack {
+pub fn handle(request: Request, settings: &Settings, clipboard: &Clipboard) -> Ack {
     match request {
         Request::Open { url } => match check_url(&url) {
             Ok(()) => match browser::launch(settings, Some(&url)) {
@@ -26,6 +27,7 @@ pub fn handle(request: Request, settings: &Settings) -> Ack {
             laptop_cpu_us: bench::cpu_us(),
             ..Ack::ok()
         },
+        Request::Clipboard { clip } => clipboard.receive(&clip),
     }
 }
 

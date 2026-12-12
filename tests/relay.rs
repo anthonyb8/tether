@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::wire::{self, Ack, Message, Request};
+use common::wire::{self, Ack, Clip, Message, Request};
 use common::{Sandbox, stderr, stdout};
 
 struct Laptop {
@@ -44,7 +44,8 @@ impl Laptop {
         let (requests, from_relay) = mpsc::channel();
         let (answers, acks) = mpsc::channel();
         thread::spawn(move || {
-            while let Some(message) = wire::read(&mut stdout) {
+            let mut reader = wire::Reader::default();
+            while let Some(message) = reader.read(&mut stdout) {
                 let _ = match message {
                     Message::Request { id, request } => requests.send((id, request)).is_ok(),
                     Message::Ack { id, ack } => answers.send((id, ack)).is_ok(),
@@ -74,6 +75,45 @@ impl Laptop {
 
     fn has_no_request(&self) -> bool {
         self.from_relay.try_recv().is_err()
+    }
+
+    /// Whether no request reaches this laptop for a while, for a check that
+    /// something is not sent.
+    fn stays_quiet(&self) -> bool {
+        self.from_relay
+            .recv_timeout(Duration::from_millis(300))
+            .is_err()
+    }
+
+    /// Reads the next clip the server sends, and acks it.
+    fn next_clip(&mut self) -> Clip {
+        match self.next_request() {
+            (id, Request::Clipboard { clip }) => {
+                self.ack(id, Ack::default());
+                clip
+            }
+            (_, other) => panic!("expected a clip, got {other:?}"),
+        }
+    }
+
+    /// Sends the server what this laptop copied, on the clipboard stream as
+    /// tether does, and returns its ack.
+    fn copy(&mut self, id: u64, clip: Clip) -> Ack {
+        let message = Message::Request {
+            id,
+            request: Request::Clipboard { clip },
+        };
+        self.to_relay
+            .as_mut()
+            .unwrap()
+            .write_all(&wire::frame_on(wire::CLIPBOARD, &message))
+            .unwrap();
+        let (acked, ack) = self
+            .acks
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the server did not answer this laptop");
+        assert_eq!(acked, id);
+        ack
     }
 
     fn ack(&mut self, id: u64, ack: Ack) {
@@ -501,7 +541,7 @@ fn a_laptop_with_an_older_tether_keeps_its_relay_and_status_names_it() {
 fn a_laptop_with_a_newer_tether_keeps_its_relay_and_status_names_the_server() {
     mismatched(
         "relay-new-laptop",
-        Some(r#"{"type":"hello","version":3}"#),
+        Some(r#"{"type":"hello","version":4}"#),
         "this server",
     );
 }
@@ -535,4 +575,70 @@ fn after_an_upgrade_the_next_laptop_to_connect_moves_every_laptop_to_the_new_hub
         new_hub, old_hub,
         "the hub from before the upgrade still runs"
     );
+}
+
+fn clip(origin: &str, stamp: u64, text: &str) -> Clip {
+    Clip {
+        origin: origin.into(),
+        stamp,
+        packed: false,
+        data: text.into(),
+    }
+}
+
+#[test]
+fn a_copy_on_one_laptop_reaches_every_other_laptop_and_not_its_own() {
+    let sandbox = sandbox("relay-clipboard");
+    let mut desktop = Laptop::connect(&sandbox, "desktop");
+    let mut laptop = Laptop::connect(&sandbox, "laptop");
+    let mut mac = Laptop::connect(&sandbox, "mac");
+
+    let copied = clip("desktop", 1_000, "cargo test --locked");
+    assert_eq!(desktop.copy(1, copied.clone()), Ack::default());
+    assert_eq!(laptop.next_clip(), copied);
+    assert_eq!(mac.next_clip(), copied);
+    assert!(desktop.stays_quiet(), "the copy came back to the desktop");
+
+    // And the other way.
+    let copied = clip("laptop", 2_000, "https://example.com/");
+    assert_eq!(laptop.copy(1, copied.clone()), Ack::default());
+    assert_eq!(desktop.next_clip(), copied);
+    assert_eq!(mac.next_clip(), copied);
+    assert!(laptop.stays_quiet(), "the copy came back to the laptop");
+}
+
+#[test]
+fn the_hub_passes_on_only_a_copy_newer_than_the_one_it_holds() {
+    let sandbox = sandbox("relay-clipboard-newest");
+    let mut desktop = Laptop::connect(&sandbox, "desktop");
+    let mut laptop = Laptop::connect(&sandbox, "laptop");
+
+    let newer = clip("desktop", 2_000, "newer");
+    desktop.copy(1, newer.clone());
+    assert_eq!(laptop.next_clip(), newer);
+    // Copied on the laptop before the desktop's copy reached it, so older:
+    // the desktop keeps its newer one, and the laptop gets nothing back.
+    assert_eq!(desktop.copy(2, clip("desktop", 2_500, "x")), Ack::default());
+    assert_eq!(laptop.next_clip().data, b"x");
+    assert_eq!(
+        laptop.copy(1, clip("laptop", 2_400, "older")),
+        Ack::default()
+    );
+    assert!(desktop.stays_quiet(), "the older copy replaced a newer one");
+    // In the same millisecond, the origin decides, the same on every machine.
+    let tie = clip("laptop", 2_500, "tie");
+    laptop.copy(2, tie.clone());
+    assert_eq!(desktop.next_clip(), tie);
+}
+
+#[test]
+fn a_laptop_that_joins_gets_the_item_last_copied() {
+    let sandbox = sandbox("relay-clipboard-join");
+    let mut desktop = Laptop::connect(&sandbox, "desktop");
+    let copied = clip("desktop", 5_000, "copied before the laptop joined");
+    assert_eq!(desktop.copy(1, copied.clone()), Ack::default());
+
+    let mut laptop = Laptop::connect(&sandbox, "laptop");
+    assert_eq!(laptop.next_clip(), copied);
+    assert!(desktop.stays_quiet(), "the copy came back to the desktop");
 }

@@ -62,6 +62,11 @@ fn read() -> Option<State> {
     alive.then_some(state)
 }
 
+/// Whether a `tether connect` is running on this machine.
+pub fn running() -> bool {
+    read().is_some()
+}
+
 /// Whether this process is the background service rather than a terminal's.
 pub fn in_background() -> bool {
     std::env::var_os("INVOCATION_ID").is_some()

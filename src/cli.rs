@@ -76,6 +76,21 @@ pub enum Command {
         /// The server's SSH host (default: TETHER_HOST, the config file, else "server")
         host: Option<String>,
     },
+    /// Pause, resume or check sharing this machine's clipboard with the others
+    Clipboard {
+        #[command(subcommand)]
+        action: ClipboardAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ClipboardAction {
+    /// Keep copies on this machine, and others' off it, until resume
+    Pause,
+    /// Share the clipboard again
+    Resume,
+    /// Say whether the clipboard is shared, paused or off, and why
+    Status,
 }
 
 /// A TCP port to share: 1 to 65535.

@@ -309,25 +309,44 @@ pub fn desktop_env(cmd: &mut Command) -> &mut Command {
     {
         return cmd;
     }
-    let Ok(out) = Command::new("systemctl")
-        .args(["--user", "show-environment"])
-        .stdin(Stdio::null())
-        .output()
-    else {
-        return cmd;
-    };
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Some((name, value)) = line.split_once('=')
-            && [
-                "DISPLAY",
-                "WAYLAND_DISPLAY",
-                "XAUTHORITY",
-                "DBUS_SESSION_BUS_ADDRESS",
-            ]
-            .contains(&name)
+    for (name, value) in systemd_envs() {
+        if [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XAUTHORITY",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ]
+        .contains(&name.as_str())
         {
             cmd.env(name, value);
         }
     }
     cmd
+}
+
+/// One variable of the desktop session's, as shared with systemd.
+#[cfg(target_os = "linux")]
+pub fn systemd_env(name: &str) -> Option<String> {
+    systemd_envs()
+        .into_iter()
+        .find_map(|(key, value)| (key == name).then_some(value))
+}
+
+/// The variables the desktop session has shared with systemd's user
+/// manager, none where there is no user systemd.
+fn systemd_envs() -> Vec<(String, String)> {
+    let Ok(out) = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            Some((name.to_owned(), value.to_owned()))
+        })
+        .collect()
 }

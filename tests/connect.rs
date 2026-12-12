@@ -54,7 +54,10 @@ fn acks(from_laptop: &Path, count: usize) -> Vec<Message> {
         let mut hello = String::new();
         let _ = reader.read_line(&mut hello);
         let acks: Vec<Message> = if hello.trim_end() == wire::HELLO {
-            std::iter::from_fn(|| wire::read(&mut reader)).collect()
+            {
+                let mut frames = wire::Reader::default();
+                std::iter::from_fn(|| frames.read(&mut reader)).collect()
+            }
         } else {
             Vec::new()
         };
@@ -522,7 +525,7 @@ fn with_an_older_tether_on_the_server_the_proxy_stays_and_status_names_the_serve
 fn with_a_newer_tether_on_the_server_the_proxy_stays_and_status_names_the_laptop() {
     mismatched_server(
         "connect-new-server",
-        r#"{"type":"hello","version":3}"#,
+        r#"{"type":"hello","version":4}"#,
         "this laptop",
     );
 }

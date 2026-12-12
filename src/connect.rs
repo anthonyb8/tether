@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::clipboard::Clipboard;
 use crate::config::Settings;
 use crate::laptop;
 use crate::link::{self, Link};
@@ -35,6 +36,9 @@ pub fn connect(host: Option<String>) -> Result<()> {
     let settings = Settings::load(host)?;
     let me = laptop::hostname();
     stop_ssh_with_us();
+    // For the life of the process, across connections, so a copy made while
+    // reconnecting is still seen, and kept here.
+    let clipboard = Clipboard::start(me.clone());
     let mut state = State {
         pid: std::process::id(),
         host: settings.host.clone(),
@@ -54,7 +58,7 @@ pub fn connect(host: Option<String>) -> Result<()> {
         state.connected_since = None;
         state::write(&state);
         let started = Instant::now();
-        let status = session(&settings, relay.then_some(me.as_str()), &state)?;
+        let status = session(&settings, relay.then_some(me.as_str()), &state, &clipboard)?;
         state.connected_since = None;
         state::write(&state);
         if relay && status.code() == Some(NOT_FOUND) {
@@ -82,7 +86,12 @@ pub fn connect(host: Option<String>) -> Result<()> {
 
 /// One ssh connection, from start to end. With `relay` (this laptop's
 /// name), the server's relay runs over it and its requests are served.
-fn session(settings: &Settings, relay: Option<&str>, state: &State) -> Result<ExitStatus> {
+fn session(
+    settings: &Settings,
+    relay: Option<&str>,
+    state: &State,
+    clipboard: &Arc<Clipboard>,
+) -> Result<ExitStatus> {
     let mut cmd = match relay {
         // A non-interactive SSH session often lacks the PATH entries
         // install.sh installs to, so name them.
@@ -148,7 +157,7 @@ fn session(settings: &Settings, relay: Option<&str>, state: &State) -> Result<Ex
     };
 
     if relay.is_some() {
-        serve(&mut child, settings, said_hello);
+        serve(&mut child, settings, said_hello, clipboard);
     } else {
         drop(said_hello);
     }
@@ -162,7 +171,12 @@ fn session(settings: &Settings, relay: Option<&str>, state: &State) -> Result<Ex
 /// Opens the link to the server's relay, and acts on each request it sends
 /// until the connection ends. Tells `said_hello` once the relay has said
 /// hello: `None` when the link is up, else why not.
-fn serve(child: &mut Child, settings: &Settings, said_hello: Sender<Option<String>>) {
+fn serve(
+    child: &mut Child,
+    settings: &Settings,
+    said_hello: Sender<Option<String>>,
+    clipboard: &Arc<Clipboard>,
+) {
     let mut to_server = child.stdin.take().unwrap();
     let mut from_server = BufReader::new(child.stdout.take().unwrap());
     // ssh passes this on once it has logged in.
@@ -188,9 +202,13 @@ fn serve(child: &mut Child, settings: &Settings, said_hello: Sender<Option<Strin
     }
     let _ = said_hello.send(None);
     let settings = settings.clone();
-    Link::start("laptop", to_server).serve(from_server, move |request| {
-        laptop::handle(request, &settings)
+    let link = Link::start("laptop", to_server);
+    clipboard.connected(Some(Arc::clone(&link)));
+    let serving = Arc::clone(clipboard);
+    link.serve(from_server, move |request| {
+        laptop::handle(request, &settings, &serving)
     });
+    clipboard.connected(None);
 }
 
 /// Makes a signal that ends connect (Ctrl-C, a closed terminal, kill, the
@@ -258,14 +276,14 @@ fn ensure_port_free(port: u16) -> Result<()> {
 
 /// Waits between reconnects: 1 s, doubling to a 30 s ceiling.
 #[derive(Default)]
-struct Backoff {
+pub struct Backoff {
     attempts: u32,
 }
 
 impl Backoff {
     const CEILING: Duration = Duration::from_secs(30);
 
-    fn next_wait(&mut self) -> Duration {
+    pub fn next_wait(&mut self) -> Duration {
         let wait = Duration::from_secs(1 << self.attempts.min(5)).min(Self::CEILING);
         self.attempts += 1;
         wait
