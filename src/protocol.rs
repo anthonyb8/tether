@@ -43,6 +43,13 @@ pub enum Request {
     /// The bytes of an image the hub holds, which a laptop asks for only
     /// when something there pastes it.
     Fetch { hash: Hash },
+    /// A screenshot taken on a laptop, for the hub to save in
+    /// `~/Screenshots`, answered with [`Ack::missing`] when the hub does not
+    /// hold its bytes yet, as a clip's image is.
+    Screenshot { image: Image },
+    /// Asks the laptop for [`crate::bench::SAMPLE`] bytes on the bulk
+    /// stream, so `bench` can time a screenshot-sized transfer.
+    Sample,
 }
 
 /// A BLAKE3 hash, which names an image's bytes wherever they are kept.
@@ -65,6 +72,11 @@ impl Request {
             Request::Clipboard { .. } => Duration::from_secs(30),
             // Up to 64 MiB, which takes a minute at 1 MB/s.
             Request::Image { .. } | Request::Fetch { .. } => Duration::from_secs(120),
+            // Its bytes are already on the server; saving them is quick.
+            Request::Screenshot { .. } => Duration::from_secs(10),
+            // Its budget is a second, but bench reports how long it took
+            // rather than that it did not answer.
+            Request::Sample => Duration::from_secs(10),
         }
     }
 
@@ -72,8 +84,8 @@ impl Request {
     /// holds up a tab to open, nor an image a text.
     pub fn stream(&self) -> Stream {
         match self {
-            Request::Clipboard { .. } => Stream::Clipboard,
-            Request::Image { .. } | Request::Fetch { .. } => Stream::Bulk,
+            Request::Clipboard { .. } | Request::Screenshot { .. } => Stream::Clipboard,
+            Request::Image { .. } | Request::Fetch { .. } | Request::Sample => Stream::Bulk,
             _ => Stream::Control,
         }
     }
@@ -82,7 +94,7 @@ impl Request {
     /// of the bytes it counts, so they do not count as the traffic they
     /// measure.
     pub fn is_bench(&self) -> bool {
-        matches!(self, Request::Ping | Request::Usage)
+        matches!(self, Request::Ping | Request::Usage | Request::Sample)
     }
 }
 
@@ -180,10 +192,10 @@ pub struct Ack {
     /// For a status request: why the link is off though the laptop is
     /// connected, naming the side whose tether to upgrade.
     pub upgrade: Option<String>,
-    /// For a clipboard request: the hub holds no bytes for the clip's
-    /// image, so the laptop sends them and the clip again.
+    /// For a clipboard or screenshot request: the hub holds no bytes for
+    /// its image, so the laptop sends them and the request again.
     pub missing: bool,
-    /// For a fetch: the image's bytes.
+    /// For a fetch: the image's bytes; for a sample, the sample's.
     pub image: Option<Blob>,
 }
 

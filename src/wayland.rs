@@ -13,7 +13,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
@@ -39,6 +39,7 @@ use wayland_protocols_wlr::data_control::v1::client::{
 use crate::clipboard::{self, Clipboard, Copy, Item, TEXT};
 use crate::connect::Backoff;
 use crate::images::MAX_IMAGE;
+use crate::inotify::Inotify;
 
 /// What KeePassXC, KWallet and other password managers offer alongside a
 /// password, with the value `secret`.
@@ -248,47 +249,17 @@ impl Missing {
     /// a socket's name reused by the next desktop; the caller tries again.
     fn wait(&self) -> Result<()> {
         let dir = self.dir.as_ref().with_context(|| self.reason.clone())?;
-        let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
-        // SAFETY: inotify_init1 takes only flags; a descriptor it returns is
-        // owned here alone.
-        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error()).context("could not start inotify");
-        }
-        // SAFETY: fd was just opened and is owned by nothing else.
-        let mut inotify = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-        // SAFETY: path is NUL-terminated and outlives the call.
-        let watch = unsafe {
-            libc::inotify_add_watch(
-                inotify.as_raw_fd(),
-                path.as_ptr(),
-                libc::IN_CREATE | libc::IN_MOVED_TO,
-            )
-        };
-        if watch < 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("could not watch {}", dir.display()));
-        }
+        let mut inotify = Inotify::new()?;
+        inotify.watch(dir, libc::IN_CREATE | libc::IN_MOVED_TO)?;
         // It may have appeared between the try and the watch.
         if socket().is_ok() {
             return Ok(());
         }
-        let mut buf = [0u8; 4096];
         loop {
-            let len = inotify.read(&mut buf).context("could not read inotify")?;
-            let mut at = 0;
-            while at + INOTIFY_HEAD <= len {
-                // SAFETY: the kernel writes whole events, each a header
-                // followed by `len` bytes of NUL-padded name; the read is
-                // unaligned, as the buffer has no alignment of its own.
-                let event: libc::inotify_event =
-                    unsafe { std::ptr::read_unaligned(buf[at..].as_ptr().cast()) };
-                let name = &buf[at + INOTIFY_HEAD..at + INOTIFY_HEAD + event.len as usize];
-                let name = OsStr::from_bytes(name.split(|&b| b == 0).next().unwrap_or_default());
-                at += INOTIFY_HEAD + event.len as usize;
+            for event in inotify.read()? {
                 let wanted = match &self.name {
-                    Some(wanted) => name == wanted,
-                    None => is_desktop(name),
+                    Some(wanted) => event.name == *wanted,
+                    None => is_desktop(&event.name),
                 };
                 if wanted {
                     return Ok(());
@@ -297,9 +268,6 @@ impl Missing {
         }
     }
 }
-
-/// The size of an inotify event before its name.
-const INOTIFY_HEAD: usize = std::mem::size_of::<libc::inotify_event>();
 
 /// What the event thread hands the reading thread.
 struct Watcher {

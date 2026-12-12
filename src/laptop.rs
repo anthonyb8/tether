@@ -6,7 +6,7 @@ use crate::bench;
 use crate::browser;
 use crate::clipboard::Clipboard;
 use crate::config::Settings;
-use crate::protocol::{Ack, Request, check_url};
+use crate::protocol::{Ack, Blob, Request, check_url};
 
 pub fn handle(request: Request, settings: &Settings, clipboard: &Clipboard) -> Ack {
     match request {
@@ -28,9 +28,13 @@ pub fn handle(request: Request, settings: &Settings, clipboard: &Clipboard) -> A
             ..Ack::ok()
         },
         Request::Clipboard { clip } => clipboard.receive(&clip),
-        Request::Image { .. } | Request::Fetch { .. } => {
+        Request::Image { .. } | Request::Fetch { .. } | Request::Screenshot { .. } => {
             Ack::error("images are kept by the server, not the laptop")
         }
+        Request::Sample => Ack {
+            image: Some(Blob(bench::sample())),
+            ..Ack::ok()
+        },
     }
 }
 

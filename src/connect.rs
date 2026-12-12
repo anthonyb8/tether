@@ -39,6 +39,11 @@ pub fn connect(host: Option<String>) -> Result<()> {
     // For the life of the process, across connections, so a copy made while
     // reconnecting is still seen, and kept here.
     let clipboard = Clipboard::start(me.clone());
+    #[cfg(target_os = "linux")]
+    match crate::screenshots::folder(settings.screenshots.clone()) {
+        Ok(dir) => crate::screenshots::watch(Arc::clone(&clipboard), dir),
+        Err(err) => eprintln!("tether: screenshots will not be sent: {err:#}"),
+    }
     let mut state = State {
         pid: std::process::id(),
         host: settings.host.clone(),

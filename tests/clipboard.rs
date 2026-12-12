@@ -22,7 +22,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{Sandbox, stdout};
+use common::{
+    Connect, Sandbox, paste_on_server, png, server, servers_laptops, start_connect, stdout,
+};
 
 /// Why these tests cannot run here, if they cannot.
 fn missing() -> Option<String> {
@@ -209,76 +211,6 @@ impl Drop for Copied {
     }
 }
 
-/// A machine's `tether connect`, killed when dropped. Its relay and the hub
-/// run with the sandbox's runtime directory, so the sandbox kills those.
-struct Connect {
-    child: Child,
-    /// Every frame it sent and received, shown when the test fails.
-    log: PathBuf,
-}
-
-impl Connect {
-    /// How many requests of `kind`, such as `Fetch`, this machine's tether
-    /// sent the server, from the frames it logged; the log holds the
-    /// relay's too, which ssh passes on.
-    fn sent(&self, kind: &str) -> usize {
-        let request = format!("request: {kind} {{");
-        self.log()
-            .lines()
-            .filter(|line| line.starts_with("tether laptop: sent ") && line.contains(&request))
-            .count()
-    }
-
-    /// Whether this machine's tether sends no more than `count` requests of
-    /// `kind` for a while, for a check that something is not sent, which
-    /// would come from a thread of its own some time after the copy.
-    fn sends_no_more(&self, kind: &str, count: usize) -> bool {
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < deadline {
-            if self.sent(kind) > count {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        self.sent(kind) == count
-    }
-
-    fn log(&self) -> String {
-        fs::read_to_string(&self.log).unwrap_or_default()
-    }
-}
-
-impl Drop for Connect {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if thread::panicking() {
-            eprintln!(
-                "{}:\n{}",
-                self.log.display(),
-                fs::read_to_string(&self.log).unwrap_or_default()
-            );
-        }
-    }
-}
-
-/// A sandbox whose ssh runs the relay right here, against the sandbox's
-/// hub, as the real one runs it on the server.
-fn server(test: &str) -> Sandbox {
-    let sandbox = Sandbox::new(test);
-    fs::create_dir_all(sandbox.dir.join("run")).unwrap();
-    sandbox.install_tether();
-    sandbox.fake("systemctl", "exit 1");
-    sandbox.fake(
-        "ssh",
-        &format!(
-            "export XDG_RUNTIME_DIR='{}'\nfor remote; do :; done\neval \"$remote\"",
-            sandbox.dir.join("run").display()
-        ),
-    );
-    sandbox
-}
-
 /// Starts `tether connect` on the machine whose desktop is `sway`, with a
 /// runtime directory of its own, and waits until it is linked to the server
 /// as the `linked`th machine and watching the clipboard.
@@ -297,30 +229,6 @@ fn connect(sandbox: &Sandbox, sway: &Sway, linked: usize) -> Connect {
             "not linked and watching: {status:?}"
         );
         thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Starts `tether connect` with `runtime` as its runtime directory, and the
-/// desktop at `display`, or none named.
-fn start_connect(sandbox: &Sandbox, runtime: &Path, display: Option<&Path>) -> Connect {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let log = runtime.join("connect.log");
-    let mut cmd = sandbox.tether(&["connect", "--foreground"]);
-    cmd.env("TETHER_PORT", port.to_string())
-        .env("XDG_RUNTIME_DIR", runtime)
-        .env_remove("WAYLAND_DISPLAY")
-        .env("TETHER_DEBUG", "1")
-        .stderr(fs::File::create(&log).unwrap());
-    if let Some(display) = display {
-        cmd.env("WAYLAND_DISPLAY", display);
-    }
-    Connect {
-        child: cmd.spawn().unwrap(),
-        log,
     }
 }
 
@@ -344,18 +252,6 @@ fn wait_for_status(runtime: &Path, prefix: &str) -> String {
         );
         thread::sleep(Duration::from_millis(20));
     }
-}
-
-fn servers_laptops(sandbox: &Sandbox) -> usize {
-    let out = sandbox
-        .tether(&["status"])
-        .env("XDG_RUNTIME_DIR", sandbox.dir.join("run"))
-        .output()
-        .unwrap();
-    stdout(&out)
-        .lines()
-        .filter(|line| line.starts_with("connected: "))
-        .count()
 }
 
 #[test]
@@ -744,28 +640,6 @@ fn while_paused_copies_stay_on_the_machine_until_resume() {
     laptop.wait_to_paste("shared again", Instant::now());
 }
 
-/// Not a real PNG, which nothing here decodes, but starting as one does.
-fn png(len: usize) -> Vec<u8> {
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-    png.extend((0..len as u32).map(|i| (i % 251) as u8));
-    png
-}
-
-/// What the server's `xclip` stand-in pastes as `mime`, as Claude Code
-/// there pastes on Ctrl+V.
-fn paste_on_server(sandbox: &Sandbox, mime: &str) -> Vec<u8> {
-    let out = Command::new(sandbox.dir.join("bin/xclip"))
-        .args(["-selection", "clipboard", "-o", "-t", mime])
-        .env("HOME", &sandbox.dir)
-        .env("XDG_RUNTIME_DIR", sandbox.dir.join("run"))
-        .env_remove("XDG_CACHE_HOME")
-        .env_remove("DISPLAY")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", common::stderr(&out));
-    out.stdout
-}
-
 #[test]
 fn an_image_copied_on_one_machine_pastes_on_the_other_and_on_the_server_crossing_once() {
     if let Some(reason) = missing() {
@@ -782,7 +656,7 @@ fn an_image_copied_on_one_machine_pastes_on_the_other_and_on_the_server_crossing
     let mut holder = desktop.copy_as(Some("image/png"), &shot);
     laptop.wait_to_offer("image/png");
     // The server got its bytes as it was copied; the laptop only its header.
-    assert_eq!(paste_on_server(&sandbox, "image/png"), shot);
+    assert_eq!(paste_on_server(&sandbox, "image/png"), Some(shot.clone()));
     assert!(
         on_laptop.sends_no_more("Fetch", 0),
         "fetched before it was pasted: {}",
@@ -833,4 +707,48 @@ fn an_image_too_large_to_share_stays_and_the_next_copy_still_crosses() {
         on_desktop.log()
     );
     assert_eq!(on_desktop.sent("Image"), 0, "{}", on_desktop.log());
+}
+
+#[test]
+fn a_screenshot_both_copied_and_saved_crosses_once() {
+    if let Some(reason) = missing() {
+        eprintln!("skipped: {reason}");
+        return;
+    }
+    let sandbox = server("clipboard-screenshot");
+    let folder = sandbox.dir.join("Pictures/Screenshots");
+    fs::create_dir_all(&folder).unwrap();
+    let desktop = Sway::start(&sandbox, "desktop");
+    let on_desktop = connect(&sandbox, &desktop, 1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !on_desktop.log().contains("sending screenshots saved in") {
+        assert!(Instant::now() < deadline, "{}", on_desktop.log());
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // As Spectacle does when set both to copy and to save.
+    let shot = png(300 * 1024);
+    let _holder = desktop.copy_as(Some("image/png"), &shot);
+    fs::write(folder.join("Screenshot_20261211_140327.png"), &shot).unwrap();
+    let latest = sandbox.dir.join("Screenshots/latest.png");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read(&latest).ok().as_deref() != Some(&shot[..]) {
+        assert!(Instant::now() < deadline, "{}", on_desktop.log());
+        thread::sleep(Duration::from_millis(20));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while paste_on_server(&sandbox, "image/png").as_deref() != Some(&shot[..]) {
+        assert!(Instant::now() < deadline, "{}", on_desktop.log());
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Its bytes cross once. Whichever of the copy and the screenshot asks
+    // first is told the server lacks them and asks again once they are
+    // sent; the other asks once, and the copy is not sent a second time.
+    assert!(on_desktop.sends_no_more("Image", 1), "{}", on_desktop.log());
+    assert_eq!(
+        on_desktop.sent("Clipboard") + on_desktop.sent("Screenshot"),
+        3,
+        "{}",
+        on_desktop.log()
+    );
 }

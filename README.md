@@ -54,6 +54,7 @@ Each setting comes from the command line, then the environment, then `~/.config/
 | SSH host of the server | `TETHER_HOST` | `host` | `server` |
 | Local SOCKS port | `TETHER_PORT` | `port` | `1080` |
 | Browser, a command or path | | `browser` | the first Chromium-family browser found, else Firefox |
+| Screenshot folder to send from, Linux only | | `screenshots` | Spectacle's, `Screenshots` in the pictures folder `~/.config/user-dirs.dirs` names, else `~/Pictures/Screenshots` |
 
 ## Open tabs on the laptop from the server
 
@@ -75,7 +76,7 @@ Set `TETHER_DEBUG=1` before `tether connect --foreground` to print every frame t
 Several laptops can be connected at once, and `tether status` lists each, the most recent first.
 The most recent gets the tabs and notifications, and the one before takes over again when it leaves.
 On the server one `tether hub` serves every connected laptop: the first laptop's relay starts it as a systemd user service started by its socket (`tether-hub.socket` and `tether-hub.service` in `~/.config/systemd/user`), or as a plain process where there is no user systemd, and it exits a moment after the last laptop leaves.
-`bench` takes about 10 seconds, or `--window <secs>` plus a moment, and prints one line per budget with what it measured for the most recent laptop: the round trip to it (median under 100 ms), idle CPU of `tether connect` on the laptop and of tether on the server, the hub and that laptop's relay together (each under 0.5%), and tether's own messages on the idle link (under 1024 B a minute; ssh's keepalives are not counted).
+`bench` takes about 10 seconds, or `--window <secs>` plus a moment, and prints one line per budget with what it measured for the most recent laptop: the round trip to it (median under 100 ms), idle CPU of `tether connect` on the laptop and of tether on the server, the hub and that laptop's relay together (each under 0.5%), tether's own messages on the idle link (under 1024 B a minute; ssh's keepalives are not counted), and how long 1 MB takes to cross from that laptop to the server on the link, as a screenshot's bytes do (under 1 s); it times that transfer alone, not noticing the file, reading it or saving it on the server.
 
 ## Share the clipboard
 
@@ -112,6 +113,20 @@ When `WAYLAND_DISPLAY` names a live display, the `wl-paste` and `wl-copy` links 
 `xclip` answers only for `-selection clipboard`, not the primary selection.
 With no machine connected, they exit 1 at once, saying so.
 `wl-paste --type image` pastes the image whatever its type, as `wl-paste` does.
+
+## Send screenshots to the server
+
+A screenshot saved on a connected machine is on the server within a second, as `~/Screenshots/latest.png`, and on the shared clipboard, so Ctrl+V there pastes it.
+`tether connect` watches the folder screenshots are saved in, Spectacle's `~/Pictures/Screenshots` unless `screenshots` in `~/.config/tether/config.toml` names another, such as `screenshots = "~/Pictures/Shots"`.
+It sends each PNG, JPEG or WebP image once whoever wrote it has closed it, so a file still being written never crosses, and leaves anything else in the folder alone.
+A folder that does not exist yet is watched for, and used once it is made.
+The server saves each as `~/Screenshots/<time>-<machine>.png`, such as `2026-12-11_14-03-27-laptop.png`, keeping a JPEG's or WebP's own extension.
+`latest.png` is a link to the newest, moved into place whole, so it never names half a screenshot; after a JPEG it is `latest.jpg` instead, so its name never lies about its type.
+Screenshots tether saved over 30 days ago are removed as each new one arrives; nothing else in `~/Screenshots` is touched.
+A screenshot's bytes cross as a copied image's do, by hash, so one Spectacle both copies and saves crosses once.
+While `tether clipboard pause` is in effect, screenshots are still saved on the server, but not put on the clipboard.
+A screenshot over 64 MiB is not sent, and `tether connect`'s log says so; one taken while not connected stays on the machine.
+Screenshots are sent only from Linux for now: on macOS the folder is not watched.
 
 ## Share a port with your phone
 

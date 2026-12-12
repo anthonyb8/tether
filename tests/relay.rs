@@ -453,10 +453,25 @@ fn bench(
                 }
             }
             Request::Notify { .. } | Request::Ping => laptop.ack(id, Ack::default()),
+            Request::Sample => laptop.ack(
+                id,
+                Ack {
+                    image: Some(sample()),
+                    ..Ack::default()
+                },
+            ),
             other => panic!("unexpected request {other:?}"),
         }
     }
     bench.join().unwrap()
+}
+
+/// What tether on a laptop sends `bench` to time a screenshot: 1 MB of
+/// BLAKE3's output, which the hub checks.
+fn sample() -> Vec<u8> {
+    let mut bytes = vec![0; 1_000_000];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    bytes
 }
 
 #[test]
@@ -464,18 +479,38 @@ fn bench_prints_each_budget_with_its_measure_and_passes_an_idle_link() {
     let sandbox = sandbox("relay-bench");
     let mut laptop = Laptop::connect(&sandbox, "mac");
     let out = bench(&sandbox, &mut laptop, [5_000, 5_000], false);
-    assert!(out.status.success(), "{}", stderr(&out));
     let report = stdout(&out);
     let lines: Vec<&str> = report.lines().collect();
-    let names = ["round trip", "laptop cpu", "server cpu", "idle messages"];
+    let names = [
+        "round trip",
+        "laptop cpu",
+        "server cpu",
+        "idle messages",
+        "screenshot",
+    ];
     assert_eq!(lines.len(), names.len(), "{report}");
     for (line, name) in lines.iter().zip(names) {
         assert!(line.starts_with(name), "{report}");
         assert!(line.contains("budget"), "{report}");
+    }
+    // An idle link meets each budget but the screenshot's, which is not
+    // judged here: 1 MB takes a debug build half its second, which a
+    // machine busy with every other test can push over. That it was timed,
+    // whole, is what is checked.
+    for line in &lines[..4] {
         assert!(line.ends_with(" ok"), "{report}");
     }
     assert!(lines[1].contains("0.00% idle"), "{report}");
     assert!(lines[3].contains(" 0 B a minute"), "{report}");
+    assert!(lines[4].contains("1 MB in "), "{report}");
+    assert!(lines[4].contains("budget 1000.0 ms"), "{report}");
+    // It exits 0 exactly when every budget is met.
+    assert_eq!(
+        out.status.success(),
+        lines[4].ends_with(" ok"),
+        "{report}{}",
+        stderr(&out)
+    );
     laptop.disconnect();
 }
 
@@ -487,10 +522,20 @@ fn bench_fails_when_a_budget_is_over() {
     let out = bench(&sandbox, &mut laptop, [0, 1_000_000], false);
     assert_eq!(out.status.code(), Some(1));
     let report = stdout(&out);
-    let laptop_cpu = report.lines().nth(1).unwrap();
-    assert!(laptop_cpu.starts_with("laptop cpu"), "{report}");
-    assert!(laptop_cpu.ends_with(" FAIL"), "{report}");
-    assert_eq!(stderr(&out), "tether: 1 of 4 budgets failed\n");
+    let lines: Vec<&str> = report.lines().collect();
+    assert!(lines[1].starts_with("laptop cpu"), "{report}");
+    assert!(lines[1].ends_with(" FAIL"), "{report}");
+    for line in [lines[0], lines[2], lines[3]] {
+        assert!(line.ends_with(" ok"), "{report}");
+    }
+    // The screenshot's budget, timed on a debug build, may fail with it on
+    // a busy machine, as the test above says.
+    let failed = lines.iter().filter(|line| line.ends_with(" FAIL")).count();
+    assert_eq!(
+        stderr(&out),
+        format!("tether: {failed} of 5 budgets failed\n"),
+        "{report}"
+    );
     laptop.disconnect();
 }
 
@@ -555,7 +600,7 @@ fn a_laptop_with_an_older_tether_keeps_its_relay_and_status_names_it() {
 fn a_laptop_with_a_newer_tether_keeps_its_relay_and_status_names_the_server() {
     mismatched(
         "relay-new-laptop",
-        Some(r#"{"type":"hello","version":5}"#),
+        Some(r#"{"type":"hello","version":6}"#),
         "this server",
     );
 }

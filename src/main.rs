@@ -6,10 +6,13 @@ mod config;
 mod connect;
 mod hub;
 mod images;
+#[cfg(target_os = "linux")]
+mod inotify;
 mod laptop;
 mod link;
 mod protocol;
 mod relay;
+mod screenshots;
 mod service;
 mod share;
 mod spawn;

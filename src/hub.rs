@@ -18,7 +18,9 @@
 //! program on the server, copies comes here, and when it is newer than the
 //! item held, it replaces it and goes on to every other connected laptop
 //! ([`crate::clipboard`]). The bytes of every image copied are kept here
-//! ([`crate::images`]), for the server to paste and the laptops to fetch.
+//! ([`crate::images`]), for the server to paste and the laptops to fetch,
+//! and each screenshot a laptop takes is saved in `~/Screenshots`
+//! ([`crate::screenshots`]).
 //!
 //! In production it runs as a systemd user service, started on demand by its
 //! socket, which the first relay sets up. Without systemd it is started by the
@@ -34,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -44,7 +46,7 @@ use crate::images::{self, MAX_IMAGE, Store};
 use crate::link::{Failed, Link, MAX_MESSAGE};
 use crate::protocol::{Ack, Blob, Clip, Hash, Image, Request};
 use crate::standin::{Answer, Board};
-use crate::{config, service, spawn};
+use crate::{bench, config, screenshots, service, spawn};
 
 /// How long a command and the hub wait on each other, beyond what the
 /// laptop has to answer.
@@ -299,6 +301,7 @@ impl Hub {
         reader: BufReader<UnixStream>,
     ) {
         let link = Link::start("hub", writer);
+        let machine = name.clone();
         {
             let mut laptops = self.laptops.lock().unwrap();
             laptops.push(Laptop {
@@ -327,6 +330,7 @@ impl Hub {
             Request::Clipboard { clip } => hub.copied(Some(&from), clip),
             Request::Image { hash, data } => hub.keep(&hash, &data.0),
             Request::Fetch { hash } => hub.fetch(&hash),
+            Request::Screenshot { image } => hub.screenshot(&machine, &image),
             _ => Ack::error("the server does not take this request from the laptop"),
         });
         self.laptops
@@ -394,6 +398,30 @@ impl Hub {
         match images.put(hash, bytes) {
             Ok(()) => Ack::ok(),
             Err(err) => Ack::error(format!("the server could not keep the image: {err}")),
+        }
+    }
+
+    /// Saves a screenshot taken on `machine` in `~/Screenshots`, once its
+    /// bytes are here: the laptop is told when they are missing, and sends
+    /// them and the screenshot again.
+    fn screenshot(&self, machine: &str, image: &Image) -> Ack {
+        let Some(images) = &self.images else {
+            return Ack::error("the server cannot keep images");
+        };
+        let Some(bytes) = images.get(&image.hash) else {
+            return Ack {
+                missing: true,
+                ..Ack::ok()
+            };
+        };
+        let saved = screenshots::saved_in().map_err(|err| format!("{err:#}"));
+        match saved.and_then(|dir| {
+            screenshots::save(&dir, machine, &image.mime, &bytes, SystemTime::now())
+        }) {
+            Ok(_) => Ack::ok(),
+            Err(reason) => Ack::error(format!(
+                "the server could not save the screenshot: {reason}"
+            )),
         }
     }
 
@@ -575,7 +603,16 @@ impl Hub {
     fn forward(&self, request: Request) -> Option<Ack> {
         let link = Arc::clone(&self.laptops.lock().unwrap().last()?.link);
         let usage = request == Request::Usage;
+        let sample = request == Request::Sample;
         let ack = answer(link.request(request), "the laptop");
+        if sample && ack.error.is_none() {
+            // Checked whole, as a screenshot's bytes are, and not passed on:
+            // bench times it arriving here, and needs only to know it did.
+            return Some(match ack.image {
+                Some(Blob(bytes)) if bytes == bench::sample() => Ack::ok(),
+                _ => Ack::error("the laptop's sample did not arrive whole"),
+            });
+        }
         if usage && ack.error.is_none() {
             // The server's share of the work is the hub's and the relay's.
             return Some(Ack {

@@ -19,6 +19,10 @@ const IDLE_BYTES_A_MINUTE: f64 = 1024.0;
 const ROUND_TRIP: Duration = Duration::from_millis(100);
 /// How many round trips to time.
 const PINGS: usize = 20;
+/// A screenshot taken on the laptop is readable on the server within this.
+const SCREENSHOT: Duration = Duration::from_secs(1);
+/// The size of the screenshot timed: 1 MB, a large PNG of a 1080p screen.
+pub const SAMPLE: usize = 1_000_000;
 
 pub fn bench(window: Duration) -> Result<()> {
     let start = usage()?;
@@ -35,6 +39,13 @@ pub fn bench(window: Duration) -> Result<()> {
     }
     trips.sort();
     let (median, worst) = (trips[PINGS / 2], trips[PINGS - 1]);
+
+    // The laptop sends it on the bulk stream, as a screenshot's bytes go,
+    // and the hub checks it whole, as it does a screenshot's, before
+    // answering.
+    let sent = Instant::now();
+    ask(&Request::Sample)?;
+    let screenshot = sent.elapsed();
 
     let percent = |from: u64, to: u64| to.saturating_sub(from) as f64 / 1e6 / secs * 100.0;
     let laptop_cpu = percent(start.laptop_cpu_us, end.laptop_cpu_us);
@@ -65,6 +76,12 @@ pub fn bench(window: Duration) -> Result<()> {
             measured: format!("{bytes_a_minute:.0} B a minute"),
             budget: format!("{IDLE_BYTES_A_MINUTE:.0} B"),
             ok: bytes_a_minute < IDLE_BYTES_A_MINUTE,
+        },
+        Line {
+            name: "screenshot",
+            measured: format!("1 MB in {}", ms(screenshot)),
+            budget: ms(SCREENSHOT),
+            ok: screenshot < SCREENSHOT,
         },
     ];
     for line in &lines {
@@ -119,6 +136,14 @@ fn ask(request: &Request) -> Result<Ack> {
         }) => bail!("{reason}"),
         Some(ack) => Ok(ack),
     }
+}
+
+/// What the laptop sends for [`Request::Sample`]: bytes that look random,
+/// so a link that compresses gains nothing on them, as on a real PNG.
+pub fn sample() -> Vec<u8> {
+    let mut bytes = vec![0; SAMPLE];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    bytes
 }
 
 fn ms(duration: Duration) -> String {

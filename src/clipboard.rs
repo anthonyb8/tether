@@ -264,6 +264,10 @@ pub struct Clipboard {
     /// Held while an image is fetched, so a second paste of it waits and
     /// finds it in the cache rather than fetching it again.
     fetching: Mutex<()>,
+    /// Held while an image may be sent to the server, so a screenshot
+    /// Spectacle both saves and copies crosses once: whichever asks second
+    /// finds the server holds it.
+    sending: Arc<Mutex<()>>,
 }
 
 impl Clipboard {
@@ -279,6 +283,7 @@ impl Clipboard {
             setter: Mutex::default(),
             cache,
             fetching: Mutex::default(),
+            sending: Arc::default(),
         });
         #[cfg(target_os = "linux")]
         {
@@ -293,6 +298,11 @@ impl Clipboard {
     /// The link to the server, while connected.
     pub fn connected(&self, link: Option<Arc<Link>>) {
         *self.link.lock().unwrap() = link;
+    }
+
+    /// The link to the server, `None` while not connected.
+    pub fn link(&self) -> Option<Arc<Link>> {
+        self.link.lock().unwrap().clone()
     }
 
     /// How to set the clipboard, while a watcher runs.
@@ -337,16 +347,41 @@ impl Clipboard {
         {
             eprintln!("tether: could not cache the image copied: {err}");
         }
-        let Some(link) = self.link.lock().unwrap().clone() else {
+        let Some(link) = self.link() else {
             return;
         };
+        let sending = Arc::clone(&self.sending);
         // On a thread, so the watcher is free for the next copy while a long
         // text or an image crosses.
         thread::spawn(move || {
-            if let Err(reason) = send(&link, Arc::new(clip), bytes) {
+            let clip = Arc::new(clip);
+            let request = || Request::Clipboard {
+                clip: Arc::clone(&clip),
+            };
+            let sent = match (&clip.image, bytes) {
+                (Some(image), Some(bytes)) => {
+                    let _one = sending.lock().unwrap();
+                    send(&link, request, Some((image, &bytes)))
+                }
+                _ => send(&link, request, None),
+            };
+            if let Err(reason) = sent {
                 eprintln!("tether: the copy did not reach the server: {reason}");
             }
         });
+    }
+
+    /// Sends `request`, which names `image`, with the image's `bytes` if
+    /// the server does not hold them already, as a screenshot is sent.
+    pub fn send_image(
+        &self,
+        link: &Link,
+        request: impl Fn() -> Request,
+        image: &Image,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let _one = self.sending.lock().unwrap();
+        send(link, request, Some((image, bytes)))
     }
 
     /// A clip from another machine, by way of the server.
@@ -412,35 +447,35 @@ impl Clipboard {
     }
 }
 
-/// Sends a copy to the server, and with it the image's `bytes` if the
-/// server does not hold them already, so an image copied again crosses once.
-fn send(link: &Link, clip: Arc<Clip>, bytes: Option<Vec<u8>>) -> Result<(), String> {
-    let copy = || {
-        let ack = answer(
-            link.request(Request::Clipboard {
-                clip: Arc::clone(&clip),
-            }),
-            "the server",
-        );
+/// Sends `request` to the server, and with it the bytes of the `image` it
+/// names if the server does not hold them already, so an image sent again
+/// crosses once.
+fn send(
+    link: &Link,
+    request: impl Fn() -> Request,
+    image: Option<(&Image, &[u8])>,
+) -> Result<(), String> {
+    let ask = || {
+        let ack = answer(link.request(request()), "the server");
         match ack.error {
             Some(reason) => Err(reason),
             None => Ok(ack.missing),
         }
     };
-    if !copy()? {
+    if !ask()? {
         return Ok(());
     }
-    let (Some(image), Some(bytes)) = (&clip.image, bytes) else {
-        return Err("the server asked for an image this copy has none of".into());
+    let Some((image, bytes)) = image else {
+        return Err("the server asked for an image this request has none of".into());
     };
     let upload = Request::Image {
         hash: image.hash,
-        data: Blob(bytes),
+        data: Blob(bytes.to_vec()),
     };
     if let Some(reason) = answer(link.request(upload), "the server").error {
         return Err(reason);
     }
-    match copy()? {
+    match ask()? {
         false => Ok(()),
         true => Err("the server did not keep the image".into()),
     }

@@ -1,0 +1,71 @@
+//! Linux's inotify, through libc: a thread that waits on it sleeps in the
+//! kernel until a file it watches changes, so nothing polls.
+
+use std::ffi::{CString, OsStr, OsString};
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+/// The size of an event before its name.
+const HEAD: usize = std::mem::size_of::<libc::inotify_event>();
+
+pub struct Inotify(File);
+
+/// One change in a watched directory.
+pub struct Event {
+    pub mask: u32,
+    /// The name of the file in the directory, empty for the directory itself.
+    pub name: OsString,
+}
+
+impl Inotify {
+    pub fn new() -> Result<Inotify> {
+        // SAFETY: inotify_init1 takes only flags; a descriptor it returns is
+        // owned here alone.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("could not start inotify");
+        }
+        // SAFETY: fd was just opened and is owned by nothing else.
+        Ok(Inotify(File::from(unsafe { OwnedFd::from_raw_fd(fd) })))
+    }
+
+    /// Watches `path` for the events in `mask`.
+    pub fn watch(&self, path: &Path, mask: u32) -> Result<()> {
+        let c_path = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: c_path is NUL-terminated and outlives the call.
+        let watch = unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), c_path.as_ptr(), mask) };
+        if watch < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("could not watch {}", path.display()));
+        }
+        Ok(())
+    }
+
+    /// Blocks until there are events, and returns them.
+    pub fn read(&mut self) -> Result<Vec<Event>> {
+        let mut buf = [0u8; 4096];
+        let len = self.0.read(&mut buf).context("could not read inotify")?;
+        let mut events = Vec::new();
+        let mut at = 0;
+        while at + HEAD <= len {
+            // SAFETY: the kernel writes whole events, each a header followed
+            // by `len` bytes of NUL-padded name; the read is unaligned, as
+            // the buffer has no alignment of its own.
+            let event: libc::inotify_event =
+                unsafe { std::ptr::read_unaligned(buf[at..].as_ptr().cast()) };
+            let name = &buf[at + HEAD..at + HEAD + event.len as usize];
+            let name = OsStr::from_bytes(name.split(|&b| b == 0).next().unwrap_or_default());
+            events.push(Event {
+                mask: event.mask,
+                name: name.to_os_string(),
+            });
+            at += HEAD + event.len as usize;
+        }
+        Ok(events)
+    }
+}

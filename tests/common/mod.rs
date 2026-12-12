@@ -7,8 +7,8 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -157,6 +157,134 @@ pub fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+/// A machine's `tether connect`, killed when dropped. Its relay and the hub
+/// run with the sandbox's runtime directory, so the sandbox kills those.
+pub struct Connect {
+    pub child: Child,
+    /// Every frame it sent and received, shown when the test fails.
+    pub log: PathBuf,
+}
+
+impl Connect {
+    /// How many requests of `kind`, such as `Fetch`, this machine's tether
+    /// sent the server, from the frames it logged; the log holds the
+    /// relay's too, which ssh passes on.
+    pub fn sent(&self, kind: &str) -> usize {
+        let request = format!("request: {kind} {{");
+        self.log()
+            .lines()
+            .filter(|line| line.starts_with("tether laptop: sent ") && line.contains(&request))
+            .count()
+    }
+
+    /// Whether this machine's tether sends no more than `count` requests of
+    /// `kind` for a while, for a check that something is not sent, which
+    /// would come from a thread of its own some time after the copy.
+    pub fn sends_no_more(&self, kind: &str, count: usize) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if self.sent(kind) > count {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.sent(kind) == count
+    }
+
+    pub fn log(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+}
+
+impl Drop for Connect {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if thread::panicking() {
+            eprintln!(
+                "{}:\n{}",
+                self.log.display(),
+                fs::read_to_string(&self.log).unwrap_or_default()
+            );
+        }
+    }
+}
+
+/// A sandbox whose ssh runs the relay right here, against the sandbox's
+/// hub, as the real one runs it on the server.
+pub fn server(test: &str) -> Sandbox {
+    let sandbox = Sandbox::new(test);
+    fs::create_dir_all(sandbox.dir.join("run")).unwrap();
+    sandbox.install_tether();
+    sandbox.fake("systemctl", "exit 1");
+    sandbox.fake(
+        "ssh",
+        &format!(
+            "export XDG_RUNTIME_DIR='{}'\nfor remote; do :; done\neval \"$remote\"",
+            sandbox.dir.join("run").display()
+        ),
+    );
+    sandbox
+}
+
+/// Starts `tether connect` with `runtime` as its runtime directory, and the
+/// desktop at `display`, or none named.
+pub fn start_connect(sandbox: &Sandbox, runtime: &Path, display: Option<&Path>) -> Connect {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let log = runtime.join("connect.log");
+    let mut cmd = sandbox.tether(&["connect", "--foreground"]);
+    cmd.env("TETHER_PORT", port.to_string())
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env_remove("WAYLAND_DISPLAY")
+        .env("TETHER_DEBUG", "1")
+        .stderr(fs::File::create(&log).unwrap());
+    if let Some(display) = display {
+        cmd.env("WAYLAND_DISPLAY", display);
+    }
+    Connect {
+        child: cmd.spawn().unwrap(),
+        log,
+    }
+}
+
+pub fn servers_laptops(sandbox: &Sandbox) -> usize {
+    let out = sandbox
+        .tether(&["status"])
+        .env("XDG_RUNTIME_DIR", sandbox.dir.join("run"))
+        .output()
+        .unwrap();
+    stdout(&out)
+        .lines()
+        .filter(|line| line.starts_with("connected: "))
+        .count()
+}
+
+/// Not a real PNG, which nothing here decodes, but starting as one does.
+pub fn png(len: usize) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend((0..len as u32).map(|i| (i % 251) as u8));
+    png
+}
+
+/// What the server's `xclip` stand-in pastes as `mime`, as Claude Code
+/// there pastes on Ctrl+V, or `None` when it fails, as with nothing of that
+/// type on the clipboard.
+pub fn paste_on_server(sandbox: &Sandbox, mime: &str) -> Option<Vec<u8>> {
+    let out = Command::new(sandbox.dir.join("bin/xclip"))
+        .args(["-selection", "clipboard", "-o", "-t", mime])
+        .env("HOME", &sandbox.dir)
+        .env("XDG_RUNTIME_DIR", sandbox.dir.join("run"))
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("DISPLAY")
+        .output()
+        .unwrap();
+    out.status.success().then_some(out.stdout)
+}
+
 /// The link's wire format, written out again rather than taken from the
 /// crate, so a change to a frame or a message that is not made here on
 /// purpose fails the tests that speak it.
@@ -165,7 +293,7 @@ pub mod wire {
 
     use serde::{Deserialize, Serialize};
 
-    pub const HELLO: &str = r#"{"type":"hello","version":4}"#;
+    pub const HELLO: &str = r#"{"type":"hello","version":5}"#;
 
     /// The streams, by their byte.
     pub const CONTROL: u8 = 0;
@@ -182,6 +310,8 @@ pub mod wire {
         Clipboard { clip: Clip },
         Image { hash: [u8; 32], data: Vec<u8> },
         Fetch { hash: [u8; 32] },
+        Screenshot { image: Image },
+        Sample,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

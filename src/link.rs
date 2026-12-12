@@ -37,7 +37,7 @@ use crate::protocol::{Ack, Request};
 
 /// The link's version, raised whenever a frame or a message changes shape.
 /// The JSON lines before the hello were version 1.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// How long a side waits for the other's hello once the connection is up.
 /// Both send theirs at once, so only a tether from before the hello takes
@@ -79,7 +79,7 @@ enum Message {
     Ack { id: u64, ack: Ack },
 }
 
-/// The line each side opens with, `{"type":"hello","version":4}`. An enum,
+/// The line each side opens with, `{"type":"hello","version":5}`. An enum,
 /// since serde checks the tag only of an enum.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
