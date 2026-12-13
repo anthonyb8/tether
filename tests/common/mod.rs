@@ -4,11 +4,15 @@
 
 #![allow(dead_code)] // each test binary uses its own part of this
 
+use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -78,7 +82,11 @@ impl Sandbox {
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_CACHE_HOME")
             .env_remove("TETHER_HOST")
-            .env_remove("TETHER_PORT");
+            .env_remove("TETHER_PORT")
+            // Nor the X11 display of the desktop the tests run in, whose
+            // clipboard a connect would otherwise share.
+            .env_remove("DISPLAY")
+            .env_remove("XAUTHORITY");
         cmd
     }
 
@@ -161,6 +169,8 @@ pub fn stderr(out: &Output) -> String {
 /// run with the sandbox's runtime directory, so the sandbox kills those.
 pub struct Connect {
     pub child: Child,
+    /// Its proxy's port, which the stand-in ssh does not open.
+    pub port: u16,
     /// Every frame it sent and received, shown when the test fails.
     pub log: PathBuf,
 }
@@ -230,6 +240,17 @@ pub fn server(test: &str) -> Sandbox {
 /// Starts `tether connect` with `runtime` as its runtime directory, and the
 /// desktop at `display`, or none named.
 pub fn start_connect(sandbox: &Sandbox, runtime: &Path, display: Option<&Path>) -> Connect {
+    start_connect_with(sandbox, runtime, display, &[])
+}
+
+/// [`start_connect`], with more of the desktop's variables, such as its X11
+/// `DISPLAY`.
+pub fn start_connect_with(
+    sandbox: &Sandbox,
+    runtime: &Path,
+    display: Option<&Path>,
+    desktop: &[(&str, &OsStr)],
+) -> Connect {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -245,8 +266,10 @@ pub fn start_connect(sandbox: &Sandbox, runtime: &Path, display: Option<&Path>) 
     if let Some(display) = display {
         cmd.env("WAYLAND_DISPLAY", display);
     }
+    cmd.envs(desktop.iter().copied());
     Connect {
         child: cmd.spawn().unwrap(),
+        port,
         log,
     }
 }
@@ -283,6 +306,143 @@ pub fn paste_on_server(sandbox: &Sandbox, mime: &str) -> Option<Vec<u8>> {
         .output()
         .unwrap();
     out.status.success().then_some(out.stdout)
+}
+
+/// Copies `bytes` as `mime` on the server with the `wl-copy` stand-in, as a
+/// program there does, or as text with none.
+pub fn copy_on_server(sandbox: &Sandbox, mime: Option<&str>, bytes: &[u8]) {
+    let mut cmd = Command::new(sandbox.dir.join("bin/wl-copy"));
+    if let Some(mime) = mime {
+        cmd.args(["--type", mime]);
+    }
+    let mut child = cmd
+        .env("HOME", &sandbox.dir)
+        .env("XDG_RUNTIME_DIR", sandbox.dir.join("run"))
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+/// What the watcher of the connect with `runtime` last recorded.
+pub fn clipboard_status(runtime: &Path) -> String {
+    fs::read_to_string(runtime.join("tether-clipboard")).unwrap_or_default()
+}
+
+/// Waits for the watcher of the connect with `runtime` to record a status
+/// that starts with `prefix`, and returns it.
+pub fn wait_for_status(runtime: &Path, prefix: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = clipboard_status(runtime);
+        if status.starts_with(prefix) {
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the clipboard never said {prefix:?}: {status:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A stand-in for a desktop without data-control, such as GNOME: it answers
+/// the Wayland requests tether makes to list what a desktop offers, offering
+/// a seat and nothing else, and counts the connections made to it.
+pub struct Gnome {
+    connections: Arc<AtomicUsize>,
+}
+
+impl Gnome {
+    pub fn listen(socket: &Path) -> Gnome {
+        let listener = UnixListener::bind(socket).unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&connections);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                counted.fetch_add(1, Ordering::SeqCst);
+                thread::spawn(move || Gnome::answer(stream));
+            }
+        });
+        Gnome { connections }
+    }
+
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    /// Answers one client until it leaves.
+    fn answer(mut stream: UnixStream) {
+        const DISPLAY: u32 = 1;
+        loop {
+            let mut head = [0u8; 8];
+            if stream.read_exact(&mut head).is_err() {
+                return;
+            }
+            let object = u32::from_ne_bytes(head[..4].try_into().unwrap());
+            let word = u32::from_ne_bytes(head[4..].try_into().unwrap());
+            let (size, opcode) = ((word >> 16) as usize, word & 0xffff);
+            let mut body = vec![0u8; size - 8];
+            if stream.read_exact(&mut body).is_err() {
+                return;
+            }
+            let new_id = || u32::from_ne_bytes(body[..4].try_into().unwrap());
+            let reply = match (object, opcode) {
+                // wl_display.get_registry: wl_registry.global for the seat.
+                (DISPLAY, 1) => {
+                    let mut args = 1u32.to_ne_bytes().to_vec();
+                    args.extend(wire_string("wl_seat"));
+                    args.extend(7u32.to_ne_bytes());
+                    event(new_id(), 0, &args)
+                }
+                // wl_display.sync: wl_callback.done, then wl_display.delete_id.
+                (DISPLAY, 0) => {
+                    let mut reply = event(new_id(), 0, &0u32.to_ne_bytes());
+                    reply.extend(event(DISPLAY, 1, &new_id().to_ne_bytes()));
+                    reply
+                }
+                _ => continue,
+            };
+            if stream.write_all(&reply).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// A Wayland event on `object`.
+fn event(object: u32, opcode: u32, args: &[u8]) -> Vec<u8> {
+    let mut message = object.to_ne_bytes().to_vec();
+    message.extend((((8 + args.len() as u32) << 16) | opcode).to_ne_bytes());
+    message.extend(args);
+    message
+}
+
+/// A string as Wayland sends one: its length with the NUL, then it, padded
+/// to 4 bytes.
+fn wire_string(text: &str) -> Vec<u8> {
+    let mut bytes = ((text.len() + 1) as u32).to_ne_bytes().to_vec();
+    bytes.extend(text.as_bytes());
+    bytes.push(0);
+    while !bytes.len().is_multiple_of(4) {
+        bytes.push(0);
+    }
+    bytes
+}
+
+/// A runtime directory for a machine with no real desktop.
+pub fn runtime(sandbox: &Sandbox, name: &str) -> PathBuf {
+    let runtime = sandbox.dir.join(name);
+    fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+    runtime
 }
 
 /// The link's wire format, written out again rather than taken from the

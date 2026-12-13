@@ -21,6 +21,8 @@ mod state;
 mod tailscale;
 #[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use std::process::ExitCode;
 use std::time::Duration;

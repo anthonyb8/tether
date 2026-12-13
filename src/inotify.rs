@@ -69,3 +69,25 @@ impl Inotify {
         Ok(events)
     }
 }
+
+/// Blocks until a file whose name `wanted` accepts is created in `dir`, or
+/// moved there, or `there` finds it already is, waking on nothing else, so
+/// waiting for a socket costs nothing. It may return early, as for a name
+/// the next server reuses; the caller tries again.
+pub fn wait_for(
+    dir: &Path,
+    wanted: impl Fn(&OsStr) -> bool,
+    there: impl Fn() -> bool,
+) -> Result<()> {
+    let mut inotify = Inotify::new()?;
+    inotify.watch(dir, libc::IN_CREATE | libc::IN_MOVED_TO)?;
+    // It may have appeared between the caller's try and the watch.
+    if there() {
+        return Ok(());
+    }
+    loop {
+        if inotify.read()?.iter().any(|event| wanted(&event.name)) {
+            return Ok(());
+        }
+    }
+}
