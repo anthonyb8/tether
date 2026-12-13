@@ -89,15 +89,17 @@ tether clipboard status   # shared, paused, or off and why
 ```
 
 `tether connect` watches the clipboard through the Wayland data-control protocol, which KDE Plasma and wlroots desktops such as sway offer, and sends each copy to the server.
+GNOME offers no data-control, so there tether shares the X11 clipboard of GNOME's XWayland instead, which GNOME keeps in step with its own both ways.
+tether stays connected to XWayland while it shares it, which keeps an XWayland GNOME starts on demand running, at a few MB.
 The server's `tether hub` keeps the newest copy and sends it to every other connected machine, which puts it on its own clipboard.
 A machine that connects gets the newest copy too.
 When two machines copy at once, the later copy wins on every machine, and a copy that arrives is never sent back.
 A copy a password manager marks secret, as KeePassXC does, never leaves the machine it was copied on.
 Text over 1 KB is compressed on the way.
 A pause lasts until `tether clipboard resume` or the end of the login.
-The clipboard is watched only on Linux with Wayland: on macOS, and under X11, it stays off.
-On a Wayland desktop without data-control, such as GNOME, it stays off too, and `status` says so; restart `tether connect` after switching to a desktop that has it.
-A `tether connect` started before the desktop waits for it, and shares the clipboard once it is up.
+The clipboard is watched only on Linux with Wayland: on macOS, and in an X11 session, it stays off.
+On a Wayland desktop with neither data-control nor XWayland it stays off too, and `tether status`, `tether clipboard status` and `tether connect`'s log say why; restart `tether connect` after switching to a desktop that has one.
+A `tether connect` started before the desktop, or before XWayland, waits for it, and shares the clipboard once it is up.
 
 An image, such as a screenshot copied to the clipboard, goes to the server as soon as it is copied, since that is where it is pasted.
 Every other machine is told only that there is one, and fetches it from the server when something there pastes it.

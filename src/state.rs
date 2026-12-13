@@ -1,6 +1,6 @@
 //! What a running `connect` tells `tether status` on the laptop: which server
-//! it connects to, whether it runs as the background service, and since when
-//! its proxy has been up.
+//! it connects to, whether it runs as the background service, since when
+//! its proxy has been up, and whether the clipboard is shared.
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -101,6 +101,7 @@ pub fn status() -> Result<()> {
             if let Some(upgrade) = state.upgrade {
                 println!("{upgrade}");
             }
+            println!("{}", crate::clipboard::status_line());
             Ok(())
         }
         None => {

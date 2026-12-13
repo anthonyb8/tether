@@ -2,7 +2,8 @@
 //! paste on every other, and on the server.
 //!
 //! Each machine's `tether connect` watches its own clipboard (on Linux,
-//! [`crate::wayland`]) and sends what is copied to the hub on the server,
+//! [`crate::wayland`], or [`crate::x11`] on a desktop such as GNOME whose
+//! Wayland clipboard cannot be watched) and sends what is copied to the hub on the server,
 //! which keeps the newest item and sends it on to every other machine, each
 //! of which puts it on its own clipboard. Nothing runs between copies.
 //!
@@ -20,6 +21,8 @@
 //!   watcher sees. A machine remembers the hash of the item it holds, and a
 //!   change to the same text and image is not a new copy, which also covers
 //!   a clipboard manager such as Klipper offering the same item again.
+//!   Each watcher also offers a [`MARKER`] with every item tether sets, by
+//!   which it knows the item when it comes back without reading it.
 //! - **Secrets stay.** A password manager marks what it copies with
 //!   `x-kde-passwordManagerHint: secret`, and such an item never leaves the
 //!   machine.
@@ -49,6 +52,20 @@ const PACK_OVER: usize = 1024;
 /// The most text a clip unpacks to: what a link message can carry at all, so
 /// a small packed clip cannot unpack to fill the memory.
 const MAX_TEXT: usize = 64 * 1024 * 1024;
+
+/// What KeePassXC, KWallet and other password managers offer alongside a
+/// password, with the value `secret`, on Wayland and X11 alike.
+pub const SECRET_HINT: &str = "x-kde-passwordManagerHint";
+/// The image type read when a copy offers it, as screenshot tools do and
+/// what a paste most often asks for; else the first `image/` type offered.
+const PNG: &str = "image/png";
+/// What tether offers alongside every item it puts on the clipboard, with
+/// the item's [`key`] in hex, so the watcher knows the item when it, or a
+/// clipboard manager offering it again, comes back, without reading an
+/// image whose bytes it would first have to fetch.
+pub const MARKER: &str = "application/x-tether-item";
+/// The most text read from the clipboard: as much as one link message holds.
+pub const MAX_READ: usize = 64 * 1024 * 1024;
 
 /// The ways applications offer text, the best first. tether offers all of
 /// them when it sets the clipboard, so every application finds one it reads.
@@ -248,6 +265,90 @@ pub struct Copy {
     pub image: Option<(String, Vec<u8>)>,
     /// An image was offered but not read, being over [`MAX_IMAGE`].
     pub too_large: bool,
+}
+
+/// Why nothing was read of a type a copy offers.
+pub enum Unread {
+    /// Over the most asked for.
+    TooLarge,
+    /// The application gave nothing, or took too long.
+    Failed,
+}
+
+/// What was copied, from the types a copy is offered in and a way to read
+/// one of them up to a size, or `None` when it is nothing tether shares or
+/// the item tether itself put there. Every watcher reads through this, so
+/// the secret, echo and image rules are the same on each.
+pub fn read_copy(
+    clipboard: &Clipboard,
+    mimes: &[String],
+    mut read: impl FnMut(&str, usize) -> Result<Vec<u8>, Unread>,
+) -> Option<Copy> {
+    let offers = |wanted: &str| mimes.iter().any(|mime| mime == wanted);
+    // Offering the hint at all marks a secret: `secret` is its only value in
+    // use, and not reading it means no slow, empty or odd hint can let a
+    // password out. A secret is never read at all.
+    if offers(SECRET_HINT) {
+        return Some(Copy {
+            secret: true,
+            ..Copy::default()
+        });
+    }
+    if offers(MARKER)
+        && let Ok(key) = read(MARKER, 64)
+        && let Some(key) = std::str::from_utf8(&key)
+            .ok()
+            .and_then(|key| u64::from_str_radix(key, 16).ok())
+        && clipboard.holds(key)
+    {
+        return None;
+    }
+    let mut copy = Copy::default();
+    if let Some(text) = TEXT.iter().find(|text| offers(text))
+        && let Ok(text) = read(text, MAX_READ)
+        && std::str::from_utf8(&text).is_ok()
+    {
+        copy.text = text;
+    }
+    let image = if offers(PNG) {
+        Some(PNG)
+    } else {
+        mimes
+            .iter()
+            .map(String::as_str)
+            .find(|mime| mime.starts_with("image/"))
+    };
+    if let Some(mime) = image {
+        match read(mime, MAX_IMAGE) {
+            Ok(bytes) if !bytes.is_empty() => copy.image = Some((mime.to_owned(), bytes)),
+            Err(Unread::TooLarge) => copy.too_large = true,
+            _ => {}
+        }
+    }
+    // Not text or an image, such as files, which tether does not share.
+    (!copy.text.is_empty() || copy.image.is_some() || copy.too_large).then_some(copy)
+}
+
+/// The types `item` is offered in when tether puts it on the clipboard: its
+/// text as every text type, its image as the type it was copied as, and
+/// the [`MARKER`].
+pub fn offers(item: &Item) -> Vec<String> {
+    let text: &[&str] = if item.text.is_empty() { &[] } else { &TEXT };
+    text.iter()
+        .map(|mime| (*mime).to_owned())
+        .chain(item.image.as_ref().map(|image| image.mime.clone()))
+        .chain([MARKER.to_owned()])
+        .collect()
+}
+
+/// What an application pasting `item` as `mime`, one of its [`offers`],
+/// is given; an image is fetched now, when it is first pasted.
+pub fn paste(clipboard: &Clipboard, item: &Item, mime: &str) -> Result<Vec<u8>, String> {
+    match &item.image {
+        _ if mime == MARKER => Ok(format!("{:x}", item.key).into_bytes()),
+        Some(image) if image.mime == mime => clipboard.image(image),
+        _ => Ok(item.text.clone()),
+    }
 }
 
 /// This machine's clipboard as `tether connect` shares it: the rules, the
@@ -506,9 +607,19 @@ fn status_path() -> Result<PathBuf> {
 }
 
 /// Records what the watcher is doing, such as "shared through
-/// ext-data-control-v1", or why it is off. A failure costs only `status`
-/// its answer.
+/// ext-data-control-v1", or why it is off, and says so in the journal when
+/// that changes, so a clipboard that is not shared shows there too. A
+/// failure to record it costs only `status` its answer.
 pub fn write_status(status: &str) {
+    static SAID: Mutex<String> = Mutex::new(String::new());
+    let mut said = SAID.lock().unwrap();
+    if *said != status {
+        match status.strip_prefix("off: ") {
+            Some(why) => eprintln!("tether: clipboard not shared: {why}"),
+            None => eprintln!("tether: clipboard {status}"),
+        }
+        status.clone_into(&mut said);
+    }
     if let Ok(path) = status_path() {
         let _ = std::fs::write(path, status);
     }
@@ -537,18 +648,24 @@ pub fn resume() -> Result<()> {
 
 /// `tether clipboard status`.
 pub fn status() -> Result<()> {
+    println!("{}", status_line());
+    Ok(())
+}
+
+/// Whether the clipboard is shared, paused, or off and why, as `tether
+/// clipboard status` and `tether status` on the laptop say it.
+pub fn status_line() -> String {
     if paused() {
-        println!("clipboard: paused; copies stay on this machine until tether clipboard resume");
-        return Ok(());
+        return "clipboard: paused; copies stay on this machine until tether clipboard resume"
+            .into();
     }
     let watcher = crate::state::running()
         .then(|| std::fs::read_to_string(status_path().ok()?).ok())
         .flatten();
     match watcher {
-        Some(status) => println!("clipboard: {}", status.trim()),
-        None => println!("clipboard: off: tether connect is not running"),
+        Some(status) => format!("clipboard: {}", status.trim()),
+        None => "clipboard: off: tether connect is not running".into(),
     }
-    Ok(())
 }
 
 #[cfg(test)]

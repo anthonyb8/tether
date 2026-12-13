@@ -11,19 +11,17 @@
 mod common;
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{
-    Connect, Sandbox, paste_on_server, png, server, servers_laptops, start_connect, stdout,
+    Connect, Gnome, Sandbox, clipboard_status, paste_on_server, png, runtime, server,
+    servers_laptops, start_connect, stdout, wait_for_status,
 };
 
 /// Why these tests cannot run here, if they cannot.
@@ -232,28 +230,6 @@ fn connect(sandbox: &Sandbox, sway: &Sway, linked: usize) -> Connect {
     }
 }
 
-/// What the watcher of the connect with `runtime` last recorded.
-fn clipboard_status(runtime: &Path) -> String {
-    fs::read_to_string(runtime.join("tether-clipboard")).unwrap_or_default()
-}
-
-/// Waits for the watcher of the connect with `runtime` to record a status
-/// that starts with `prefix`, and returns it.
-fn wait_for_status(runtime: &Path, prefix: &str) -> String {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let status = clipboard_status(runtime);
-        if status.starts_with(prefix) {
-            return status;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the clipboard never said {prefix:?}: {status:?}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
 #[test]
 fn text_copied_on_one_machine_pastes_on_the_other_both_ways_and_crosses_once() {
     if let Some(reason) = missing() {
@@ -308,125 +284,53 @@ fn a_long_text_crosses_whole() {
     laptop.wait_to_paste(&long, Instant::now());
 }
 
-/// A stand-in for a desktop without data-control, such as GNOME: it answers
-/// the Wayland requests tether makes to list what a desktop offers, offering
-/// a seat and nothing else, and counts the connections made to it.
-struct Gnome {
-    connections: Arc<AtomicUsize>,
-}
-
-impl Gnome {
-    fn listen(socket: &Path) -> Gnome {
-        let listener = UnixListener::bind(socket).unwrap();
-        let connections = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&connections);
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { return };
-                counted.fetch_add(1, Ordering::SeqCst);
-                thread::spawn(move || Gnome::answer(stream));
-            }
-        });
-        Gnome { connections }
-    }
-
-    fn connections(&self) -> usize {
-        self.connections.load(Ordering::SeqCst)
-    }
-
-    /// Answers one client until it leaves.
-    fn answer(mut stream: UnixStream) {
-        const DISPLAY: u32 = 1;
-        loop {
-            let mut head = [0u8; 8];
-            if stream.read_exact(&mut head).is_err() {
-                return;
-            }
-            let object = u32::from_ne_bytes(head[..4].try_into().unwrap());
-            let word = u32::from_ne_bytes(head[4..].try_into().unwrap());
-            let (size, opcode) = ((word >> 16) as usize, word & 0xffff);
-            let mut body = vec![0u8; size - 8];
-            if stream.read_exact(&mut body).is_err() {
-                return;
-            }
-            let new_id = || u32::from_ne_bytes(body[..4].try_into().unwrap());
-            let reply = match (object, opcode) {
-                // wl_display.get_registry: wl_registry.global for the seat.
-                (DISPLAY, 1) => {
-                    let mut args = 1u32.to_ne_bytes().to_vec();
-                    args.extend(wire_string("wl_seat"));
-                    args.extend(7u32.to_ne_bytes());
-                    event(new_id(), 0, &args)
-                }
-                // wl_display.sync: wl_callback.done, then wl_display.delete_id.
-                (DISPLAY, 0) => {
-                    let mut reply = event(new_id(), 0, &0u32.to_ne_bytes());
-                    reply.extend(event(DISPLAY, 1, &new_id().to_ne_bytes()));
-                    reply
-                }
-                _ => continue,
-            };
-            if stream.write_all(&reply).is_err() {
-                return;
-            }
-        }
-    }
-}
-
-/// A Wayland event on `object`.
-fn event(object: u32, opcode: u32, args: &[u8]) -> Vec<u8> {
-    let mut message = object.to_ne_bytes().to_vec();
-    message.extend((((8 + args.len() as u32) << 16) | opcode).to_ne_bytes());
-    message.extend(args);
-    message
-}
-
-/// A string as Wayland sends one: its length with the NUL, then it, padded
-/// to 4 bytes.
-fn wire_string(text: &str) -> Vec<u8> {
-    let mut bytes = ((text.len() + 1) as u32).to_ne_bytes().to_vec();
-    bytes.extend(text.as_bytes());
-    bytes.push(0);
-    while !bytes.len().is_multiple_of(4) {
-        bytes.push(0);
-    }
-    bytes
-}
-
-/// A runtime directory for a machine with no real desktop.
-fn runtime(sandbox: &Sandbox, name: &str) -> PathBuf {
-    let runtime = sandbox.dir.join(name);
-    fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
-    runtime
-}
-
 #[test]
-fn a_desktop_without_data_control_is_asked_once_and_status_says_why() {
+fn a_desktop_without_data_control_or_xwayland_is_asked_once_and_says_why() {
     let sandbox = server("clipboard-no-data-control");
     let runtime = runtime(&sandbox, "gnome");
     let gnome = Gnome::listen(&runtime.join("wayland-0"));
-    let _connect = start_connect(&sandbox, &runtime, Some(Path::new("wayland-0")));
+    let connect = start_connect(&sandbox, &runtime, Some(Path::new("wayland-0")));
 
-    wait_for_status(
-        &runtime,
-        "off: the desktop does not offer the data-control protocol",
-    );
+    let why = "off: the desktop does not offer the data-control protocol, as KDE Plasma and sway do, and DISPLAY is not set, so there is no XWayland to share it through";
+    wait_for_status(&runtime, why);
     // Asking again could only get the same answer: the first retry would
     // come after a second, the next two after that.
     thread::sleep(Duration::from_millis(3500));
     assert_eq!(gnome.connections(), 1, "tether asked the desktop again");
 
+    // In the journal, once.
+    let said = why.replace("off: ", "tether: clipboard not shared: ");
+    assert_eq!(
+        connect.log().lines().filter(|line| *line == said).count(),
+        1,
+        "{}",
+        connect.log()
+    );
+    let clipboard_line = format!("clipboard: {why}");
     let out = sandbox
         .tether(&["clipboard", "status"])
         .env("XDG_RUNTIME_DIR", &runtime)
         .output()
         .unwrap();
-    assert!(
-        stdout(&out)
-            .starts_with("clipboard: off: the desktop does not offer the data-control protocol"),
-        "{}",
-        stdout(&out)
-    );
+    assert_eq!(stdout(&out).trim_end(), clipboard_line);
+    // And in the laptop's status, below the connection's, once its proxy
+    // is up, as ssh's would be.
+    let _proxy = std::net::TcpListener::bind(("127.0.0.1", connect.port)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        let out = sandbox
+            .tether(&["status"])
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .output()
+            .unwrap();
+        if out.status.success() || Instant::now() > deadline {
+            break stdout(&out);
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let lines: Vec<&str> = status.lines().collect();
+    assert!(lines[0].starts_with("connected to "), "{status}");
+    assert_eq!(lines.last(), Some(&clipboard_line.as_str()), "{status}");
 }
 
 #[test]

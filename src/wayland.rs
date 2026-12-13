@@ -36,34 +36,19 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_offer_v1 as wlr_offer, zwlr_data_control_source_v1 as wlr_source,
 };
 
-use crate::clipboard::{self, Clipboard, Copy, Item, TEXT};
+use crate::clipboard::{self, Clipboard, Copy, Item, Unread};
 use crate::connect::Backoff;
-use crate::images::MAX_IMAGE;
-use crate::inotify::Inotify;
+use crate::inotify;
 
-/// What KeePassXC, KWallet and other password managers offer alongside a
-/// password, with the value `secret`.
-const SECRET_HINT: &str = "x-kde-passwordManagerHint";
-/// The image type read when a copy offers it, as screenshot tools do and
-/// what a paste most often asks for; else the first `image/` type offered.
-const PNG: &str = "image/png";
-/// What tether offers alongside every item it puts on the clipboard, with
-/// the item's [`clipboard::key`] in hex, so the watcher knows the item when
-/// it, or a clipboard manager offering it again, comes back, without reading
-/// an image whose bytes it would first have to fetch.
-const MARKER: &str = "application/x-tether-item";
 /// How long an application may go quiet while handing over what it offered
 /// before the copy is given up on, so one that never finishes cannot stop
 /// every later copy from being read.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
-/// The most text read from the clipboard: as much as one link message holds.
-const MAX_READ: usize = 64 * 1024 * 1024;
-
 /// Watches the desktop's clipboard for as long as `tether connect` runs.
 /// Until there is a desktop it waits for its socket to appear, and it tries
 /// again only once a connection that could share the clipboard is lost: a
 /// desktop without data-control, such as GNOME, never gains it, so tether
-/// stops there rather than ask again and again.
+/// watches its X11 clipboard instead rather than ask again and again.
 pub fn watch(clipboard: &Arc<Clipboard>) {
     let mut backoff = Backoff::default();
     loop {
@@ -72,7 +57,9 @@ pub fn watch(clipboard: &Arc<Clipboard>) {
         clipboard.watching(None);
         match ended {
             Ended::Unsupported(err) => {
-                clipboard::write_status(&format!("off: {err:#}"));
+                // As on GNOME, which keeps its X11 clipboard in step with
+                // its own, so that one is watched instead.
+                crate::x11::watch(clipboard, &format!("{err:#}"));
                 return;
             }
             Ended::NoDesktop(missing) => {
@@ -249,23 +236,14 @@ impl Missing {
     /// a socket's name reused by the next desktop; the caller tries again.
     fn wait(&self) -> Result<()> {
         let dir = self.dir.as_ref().with_context(|| self.reason.clone())?;
-        let mut inotify = Inotify::new()?;
-        inotify.watch(dir, libc::IN_CREATE | libc::IN_MOVED_TO)?;
-        // It may have appeared between the try and the watch.
-        if socket().is_ok() {
-            return Ok(());
-        }
-        loop {
-            for event in inotify.read()? {
-                let wanted = match &self.name {
-                    Some(wanted) => event.name == *wanted,
-                    None => is_desktop(&event.name),
-                };
-                if wanted {
-                    return Ok(());
-                }
-            }
-        }
+        inotify::wait_for(
+            dir,
+            |name| match &self.name {
+                Some(wanted) => name == wanted,
+                None => is_desktop(name),
+            },
+            || socket().is_ok(),
+        )
     }
 }
 
@@ -311,58 +289,9 @@ fn read_copies(conn: &Connection, clipboard: &Clipboard, offers: &Receiver<Offer
 /// What was copied, or `None` when it is nothing tether shares or the item
 /// tether itself put there.
 fn read_copy(conn: &Connection, clipboard: &Clipboard, offer: &Offer) -> Option<Copy> {
-    let mimes = offer.mimes();
-    let offers = |wanted: &str| mimes.iter().any(|mime| mime == wanted);
-    // Offering the hint at all marks a secret: `secret` is its only value in
-    // use, and not reading it means no slow, empty or odd hint can let a
-    // password out. A secret is never read at all.
-    if offers(SECRET_HINT) {
-        return Some(Copy {
-            secret: true,
-            ..Copy::default()
-        });
-    }
-    if offers(MARKER)
-        && let Ok(key) = read(conn, offer, MARKER, 64)
-        && let Some(key) = std::str::from_utf8(&key)
-            .ok()
-            .and_then(|key| u64::from_str_radix(key, 16).ok())
-        && clipboard.holds(key)
-    {
-        return None;
-    }
-    let mut copy = Copy::default();
-    if let Some(text) = TEXT.iter().find(|text| offers(text))
-        && let Ok(text) = read(conn, offer, text, MAX_READ)
-        && std::str::from_utf8(&text).is_ok()
-    {
-        copy.text = text;
-    }
-    let image = if offers(PNG) {
-        Some(PNG)
-    } else {
-        mimes
-            .iter()
-            .map(String::as_str)
-            .find(|mime| mime.starts_with("image/"))
-    };
-    if let Some(mime) = image {
-        match read(conn, offer, mime, MAX_IMAGE) {
-            Ok(bytes) if !bytes.is_empty() => copy.image = Some((mime.to_owned(), bytes)),
-            Err(Unread::TooLarge) => copy.too_large = true,
-            _ => {}
-        }
-    }
-    // Not text or an image, such as files, which tether does not share.
-    (!copy.text.is_empty() || copy.image.is_some() || copy.too_large).then_some(copy)
-}
-
-/// Why nothing was read.
-enum Unread {
-    /// Over the most asked for.
-    TooLarge,
-    /// The application gave nothing, or took too long.
-    Failed,
+    clipboard::read_copy(clipboard, &offer.mimes(), |mime, max| {
+        read(conn, offer, mime, max)
+    })
 }
 
 /// What the application behind `offer` gives for `mime`, up to `max` bytes.
@@ -400,18 +329,14 @@ fn read(conn: &Connection, offer: &Offer, mime: &str, max: usize) -> Result<Vec<
 fn serve(clipboard: &Arc<Clipboard>, item: &Arc<Item>, mime: &str, fd: OwnedFd) {
     let (clipboard, item, mime) = (Arc::clone(clipboard), Arc::clone(item), mime.to_owned());
     thread::spawn(move || {
-        let bytes = match &item.image {
-            _ if mime == MARKER => format!("{:x}", item.key).into_bytes(),
-            Some(image) if image.mime == mime => match clipboard.image(image) {
-                Ok(bytes) => bytes,
-                Err(reason) => {
-                    // Closing the pipe tells the application there is
-                    // nothing to paste.
-                    eprintln!("tether: could not paste the image: {reason}");
-                    return;
-                }
-            },
-            _ => item.text.clone(),
+        let bytes = match clipboard::paste(&clipboard, &item, &mime) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                // Closing the pipe tells the application there is nothing
+                // to paste.
+                eprintln!("tether: could not paste the image: {reason}");
+                return;
+            }
         };
         // A paste the application gave up on is not tether's to report.
         let _ = File::from(fd).write_all(&bytes);
@@ -436,13 +361,7 @@ impl Board {
     /// and its image as the type it was copied as, and serves it until
     /// something else is copied.
     fn set(&self, qh: &QueueHandle<Watcher>, item: Arc<Item>) {
-        let text: &[&str] = if item.text.is_empty() { &[] } else { &TEXT };
-        let mimes: Vec<String> = text
-            .iter()
-            .map(|mime| (*mime).to_owned())
-            .chain(item.image.as_ref().map(|image| image.mime.clone()))
-            .chain([MARKER.to_owned()])
-            .collect();
+        let mimes = clipboard::offers(&item);
         match self {
             Board::Ext(manager, device) => {
                 let source = manager.create_data_source(qh, Arc::clone(&item));

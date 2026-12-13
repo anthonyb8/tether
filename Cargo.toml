@@ -24,3 +24,6 @@ strip = true
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3.12", default-features = false, features = ["client"] }
+# Pure Rust too, needing no libxcb, for the X11 clipboard GNOME keeps in step
+# with its own through XWayland.
+x11rb = { version = "0.14.0", default-features = false, features = ["xfixes"] }
