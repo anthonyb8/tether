@@ -19,7 +19,12 @@
 //!
 //! For a catch-up, it lists what each tree tether made holds outside HEAD
 //! and in its folders, read from this disk each time, and keeps only when
-//! each tree last caught up, for `tether mirror status`.
+//! each tree last caught up, for `tether mirror status`, and which trees
+//! have a catch-up under way, for `tether takeover`.
+//!
+//! Once this laptop has taken a tree over ([`super::takeover`]), nothing of
+//! the server's is written to it, nor to its repository, and the hub is
+//! told so each time the laptop joins.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -32,17 +37,20 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
+use super::takeover::{self, Takeover};
 use super::{Settings, branches, git, git_in, refs, remotes, run, run_with, socket_path};
 use crate::config;
 use crate::link::Link;
 use crate::protocol::{
     Ack, Change, Have, Holding, Kept, Length, Manifest, Outside, Remote, Repo, Request, Tree,
-    TreeState, TreeStatus,
+    TreeState, TreeStatus, Writing,
 };
 
 /// What a laptop with the mirror off says, and how to turn it on.
-const OFF: &str = "enabled is not set in ~/.config/tether/mirror.toml on this laptop";
+pub(super) const OFF: &str = "enabled is not set in ~/.config/tether/mirror.toml on this laptop";
 
 /// The mirror as the last join left it.
 enum Joined {
@@ -70,7 +78,8 @@ pub struct Mirror {
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// To the server, while connected.
     link: Mutex<Option<Arc<Link>>>,
-    /// Held while the times each tree last caught up are read and written.
+    /// Held while the times each tree last caught up, and the trees with a
+    /// catch-up under way, are read and written.
     times: Mutex<()>,
 }
 
@@ -109,11 +118,16 @@ impl Mirror {
     /// hold when the mirror is on, nothing when it is off, and an error
     /// when the homes differ, since every path is mirrored as it is.
     pub fn hello(&self, home: &str) -> Ack {
-        let (joined, ack) = match hello(home) {
-            Ok(Some(holding)) => (
+        let (joined, ack) = match hello(home).and_then(|held| self.joining(held)) {
+            Ok(Some(Copies {
+                have,
+                writing,
+                trees: _,
+            })) => (
                 Joined::On,
                 Ack {
-                    holding: Some(holding),
+                    holding: Some(have),
+                    writing,
                     ..Ack::ok()
                 },
             ),
@@ -127,6 +141,34 @@ impl Mirror {
         ack
     }
 
+    /// Marks each tree `copies` names, none taken over, as catching up
+    /// until the hub says it has, since a laptop that joins is caught up on
+    /// each.
+    fn joining(&self, copies: Option<Copies>) -> Result<Option<Copies>> {
+        let Some(copies) = copies else {
+            return Ok(None);
+        };
+        let _held = self.times.lock().unwrap();
+        let mut catching_up = catching_up()?;
+        catching_up.extend(copies.trees.iter().cloned());
+        write_json(&catching_up_path()?, &catching_up)?;
+        Ok(Some(copies))
+    }
+
+    /// Adds `tree` to the trees with a catch-up under way, or takes it out.
+    fn catching_up(&self, tree: &str, under_way: bool) -> Result<()> {
+        let _held = self.times.lock().unwrap();
+        let mut trees = catching_up()?;
+        if under_way {
+            trees.insert(tree.to_owned());
+        } else {
+            trees.remove(tree);
+        }
+        // Only trees still here, so the record never grows without end.
+        trees.retain(|path| Path::new(path).is_dir());
+        write_json(&catching_up_path()?, &trees)
+    }
+
     /// Writes a piece of `source`'s bundle into its spool.
     pub fn piece(&self, source: &str, offset: u64, data: &[u8]) -> Ack {
         // Checked here as well as in apply, so a server cannot fill this
@@ -134,6 +176,10 @@ impl Mirror {
         if !self.on() {
             return Ack::error(OFF_HERE);
         }
+        let _turn = match turn(|taken| taken.has_repo(source)) {
+            Ok(turn) => turn,
+            Err(refused) => return Ack::error(refused),
+        };
         let lock = self.lock(source);
         let _held = lock.lock().unwrap();
         match spool(source, offset, data) {
@@ -152,9 +198,18 @@ impl Mirror {
         if !self.on() {
             return Ack::error(OFF_HERE);
         }
+        let (_turn, taken) = match take_turn(false).and_then(|turn| Ok((turn, takeover::load()?))) {
+            Ok(held) => held,
+            Err(err) => return Ack::error(format!("{err:#}")),
+        };
+        // Its branches move with the server's, which would move a tree's
+        // taken over here under it.
+        if taken.has_repo(&repo.source) {
+            return Ack::error(IN_CHARGE);
+        }
         let lock = self.lock(&repo.source);
         let _held = lock.lock().unwrap();
-        match apply(repo, bundle) {
+        match apply(repo, bundle, &taken) {
             Ok(trees) => {
                 self.trees
                     .lock()
@@ -172,9 +227,10 @@ impl Mirror {
         if !self.on() {
             return Ack::error(OFF_HERE);
         }
-        if is_writer() {
-            return Ack::error(IN_CHARGE);
-        }
+        let _turn = match turn(|taken| taken.has_tree(tree) || taken.has_repo(source)) {
+            Ok(turn) => turn,
+            Err(refused) => return Ack::error(refused),
+        };
         // Held as an update is, so a tree is never written while it is
         // being added or removed.
         let lock = self.lock(source);
@@ -192,9 +248,10 @@ impl Mirror {
         if !self.on() {
             return Ack::error(OFF_HERE);
         }
-        if is_writer() {
-            return Ack::error(IN_CHARGE);
-        }
+        let _turn = match turn(|taken| taken.has_tree(tree) || taken.has_repo(source)) {
+            Ok(turn) => turn,
+            Err(refused) => return Ack::error(refused),
+        };
         // Held as the tree's repository is, so the tree is never removed
         // while its folder is written on the strength of it.
         let lock = self.lock(source);
@@ -215,8 +272,16 @@ impl Mirror {
             return Ack::error(OFF_HERE);
         }
         // Nothing is sent to a laptop in charge, so nothing is listed.
-        if is_writer() {
-            return Ack::error(IN_CHARGE);
+        let _turn = match turn(|taken| taken.has_tree(tree) || taken.has_repo(source)) {
+            Ok(turn) => turn,
+            Err(refused) => return Ack::error(refused),
+        };
+        // Under way from here until the hub says it is done, so a catch-up
+        // cut off shows in `tether takeover`.
+        if ours(source, tree).is_ok()
+            && let Err(err) = self.catching_up(tree, true)
+        {
+            return Ack::error(format!("{err:#}"));
         }
         let lock = self.lock(source);
         let _held = lock.lock().unwrap();
@@ -235,12 +300,15 @@ impl Mirror {
             return Ack::error(OFF_HERE);
         }
         let result = ours(source, tree).and_then(|()| {
-            let _held = self.times.lock().unwrap();
-            let mut times = times()?;
-            times.insert(tree.to_owned(), crate::state::now());
-            // Only trees still here, so the record never grows without end.
-            times.retain(|path, _| Path::new(path).is_dir());
-            write_times(&times)
+            {
+                let _held = self.times.lock().unwrap();
+                let mut times = times()?;
+                times.insert(tree.to_owned(), crate::state::now());
+                // Only trees still here, so the record never grows without end.
+                times.retain(|path, _| Path::new(path).is_dir());
+                write_json(&times_path()?, &times)?;
+            }
+            self.catching_up(tree, false)
         });
         match result {
             Ok(()) => Ack::ok(),
@@ -254,9 +322,10 @@ impl Mirror {
         if !self.on() {
             return Ack::error(OFF_HERE);
         }
-        if is_writer() {
-            return Ack::error("this laptop is in charge, so its copies stay");
-        }
+        let _turn = match turn(|taken| taken.has_repo(source)) {
+            Ok(turn) => turn,
+            Err(refused) => return Ack::error(refused),
+        };
         let lock = self.lock(source);
         let _held = lock.lock().unwrap();
         match gone(source) {
@@ -284,23 +353,45 @@ impl Mirror {
         }
         let ack = match serde_json::from_str::<Request>(&line) {
             Ok(Request::MirrorStatus) => self.report(),
-            Ok(_) => Ack::error("tether connect answers only mirror status here"),
+            Ok(Request::MirrorWriting { .. }) => self.tell_hub(),
+            Ok(_) => Ack::error("tether connect answers only mirror status and takeover here"),
             Err(err) => Ack::error(format!("bad request: {err}")),
         };
         let _ = writeln!(writer, "{}", serde_json::to_string(&ack).unwrap());
     }
 
+    /// Tells the hub, while linked, every tree taken over here, as `tether
+    /// takeover` asks once it has taken more over. The list is read from
+    /// this disk, not from the request, so it is always the whole record.
+    fn tell_hub(&self) -> Ack {
+        let writing = match takeover::load() {
+            Ok(taken) => taken.writing(),
+            Err(err) => return Ack::error(format!("{err:#}")),
+        };
+        let Some(link) = self.link.lock().unwrap().clone() else {
+            return Ack::error(takeover::NOT_LINKED);
+        };
+        match link.request(Request::MirrorWriting { writing }) {
+            Ok(ack) => ack,
+            Err(_) => Ack::error("the server did not answer"),
+        }
+    }
+
     /// The hub's view while connected, which knows how far behind each
     /// tree is, else each tree as last applied here; with when each last
-    /// caught up, which only this laptop keeps.
+    /// caught up, and which this laptop took over, which only it keeps.
     fn report(&self) -> Ack {
         let mut ack = self.trees_now();
         let times = {
             let _held = self.times.lock().unwrap();
             times().unwrap_or_default()
         };
+        let taken = takeover::load().unwrap_or_default();
         for tree in &mut ack.trees {
             tree.caught_up = times.get(&tree.path).copied();
+            if taken.has_tree(&tree.path) {
+                tree.state = TreeState::TakenOver;
+            }
         }
         ack
     }
@@ -354,8 +445,17 @@ fn listen() -> Result<Option<UnixListener>> {
     Ok(Some(listener))
 }
 
+/// What the copies here hold, for the hub's hello.
+struct Copies {
+    have: Vec<Have>,
+    /// Each tree taken over here.
+    writing: Vec<Writing>,
+    /// Each other tree tether made here, by its path.
+    trees: Vec<String>,
+}
+
 /// What the copies here hold, `None` when the mirror is off here.
-fn hello(home: &str) -> Result<Option<Vec<Have>>> {
+fn hello(home: &str) -> Result<Option<Copies>> {
     if !Settings::load()?.enabled {
         return Ok(None);
     }
@@ -365,34 +465,55 @@ fn hello(home: &str) -> Result<Option<Vec<Have>>> {
             "the server's home is {home} and this laptop's is {mine}; the mirror needs them the same, since each tree goes to the same path"
         );
     }
+    let taken = takeover::load()?;
+    let writing = taken.writing();
     let repos = repos_dir()?;
     let entries = match fs::read_dir(&repos) {
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Ok(Some(Vec::new()));
+            return Ok(Some(Copies {
+                have: Vec::new(),
+                writing,
+                trees: Vec::new(),
+            }));
         }
         result => result.with_context(|| format!("could not read {}", repos.display()))?,
     };
-    // A copy that cannot be read is left out, so the server sends it whole.
-    let have = entries
-        .flatten()
-        .filter_map(|entry| {
-            let dir = entry.path();
-            let source = run(git_in(&dir).args(["config", "tether.source"])).ok()?;
-            Some(Have {
-                source: source.trim_end().to_owned(),
-                oids: tips(&dir).ok()?,
-            })
-        })
-        .collect();
-    Ok(Some(have))
+    let mut have = Vec::new();
+    let mut trees = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        // A copy that cannot be read is left out, so the server sends it whole.
+        let (Ok(source), Ok(oids)) = (
+            run(git_in(&dir).args(["config", "tether.source"])),
+            tips(&dir),
+        ) else {
+            continue;
+        };
+        have.push(Have {
+            source: source.trim_end().to_owned(),
+            oids,
+        });
+        trees.extend(
+            worktrees(&dir)
+                .into_iter()
+                .flatten()
+                .filter_map(|tree| tree.path.to_str().map(str::to_owned))
+                .filter(|tree| !taken.has_tree(tree)),
+        );
+    }
+    Ok(Some(Copies {
+        have,
+        writing,
+        trees,
+    }))
 }
 
 /// The mirror's data: the repositories, and the bundles on their way.
-fn data_dir() -> Result<PathBuf> {
+pub(super) fn data_dir() -> Result<PathBuf> {
     Ok(config::state_dir()?.join("mirror"))
 }
 
-fn repos_dir() -> Result<PathBuf> {
+pub(super) fn repos_dir() -> Result<PathBuf> {
     Ok(data_dir()?.join("repos"))
 }
 
@@ -406,16 +527,47 @@ fn repo_dir(source: &str) -> Result<PathBuf> {
     Ok(repos_dir()?.join(format!("{}.git", id(source))))
 }
 
-fn spool_path(source: &str) -> Result<PathBuf> {
+pub(super) fn spool_path(source: &str) -> Result<PathBuf> {
     Ok(data_dir()?
         .join("spool")
         .join(format!("{}.bundle", id(source))))
 }
 
-/// Whether this laptop is the one in charge, as after a takeover, when the
-/// server's changes must not touch its trees.
-fn is_writer() -> bool {
-    data_dir().is_ok_and(|dir| dir.join("writer").exists())
+/// Takes this process's turn on the lock `tether takeover` and the
+/// mirror's writes share across processes: shared for a write, so writes go
+/// on side by side, and exclusive for a takeover, so a write already under
+/// way finishes before the takeover records how the trees stand, and none
+/// starts until it has written what it took over. Held until dropped.
+pub(super) fn take_turn(exclusive: bool) -> Result<fs::File> {
+    let path = data_dir()?.join("takeover.lock");
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
+    }
+    let file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("could not open {}", path.display()))?;
+    if exclusive {
+        file.lock()
+    } else {
+        file.lock_shared()
+    }
+    .with_context(|| format!("could not lock {}", path.display()))?;
+    Ok(file)
+}
+
+/// A write's turn, once the trees taken over here, read under it, show the
+/// write may go ahead; else why it is refused, as this laptop is in charge
+/// of what `taken` picks out, or cannot tell whether it is.
+fn turn(taken: impl FnOnce(&Takeover) -> bool) -> Result<fs::File, String> {
+    let turn = take_turn(false).map_err(|err| format!("{err:#}"))?;
+    match takeover::load() {
+        Ok(record) if taken(&record) => Err(IN_CHARGE.into()),
+        Ok(_) => Ok(turn),
+        Err(err) => Err(format!("{err:#}")),
+    }
 }
 
 fn spool(source: &str, offset: u64, data: &[u8]) -> Result<()> {
@@ -446,13 +598,13 @@ fn tips(dir: &Path) -> Result<Vec<String>> {
 }
 
 /// A worktree of a copy, as `git worktree list` gives it.
-struct Worktree {
-    path: PathBuf,
-    oid: String,
-    branch: Option<String>,
+pub(super) struct Worktree {
+    pub path: PathBuf,
+    pub oid: String,
+    pub branch: Option<String>,
 }
 
-fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
+pub(super) fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
     let out = run(git_in(dir).args(["worktree", "list", "--porcelain", "-z"]))?;
     let mut trees = Vec::new();
     // Records end with an empty field; the bare repository's own is skipped.
@@ -482,7 +634,7 @@ fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
 }
 
 /// Makes the copy of `repo` match it, and says how each tree stands.
-fn apply(repo: &Repo, bundle: u64) -> Result<Vec<TreeStatus>> {
+fn apply(repo: &Repo, bundle: u64, taken: &Takeover) -> Result<Vec<TreeStatus>> {
     let dir = repo_dir(&repo.source)?;
     if !dir.exists() {
         fs::create_dir_all(repos_dir()?)?;
@@ -513,12 +665,11 @@ fn apply(repo: &Repo, bundle: u64) -> Result<Vec<TreeStatus>> {
     set_remotes(&dir, &repo.remotes)?;
 
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
-    let writer = is_writer();
     let trees = repo
         .trees
         .iter()
         .map(|tree| {
-            let state = match place(&dir, tree, &before, &home, writer) {
+            let state = match place(&dir, tree, &before, &home, taken) {
                 Ok(()) => TreeState::InStep,
                 Err(Placed::Refused(reason)) => TreeState::Refused(reason),
                 Err(Placed::Failed(err)) => TreeState::Failed(format!("{err:#}")),
@@ -526,20 +677,19 @@ fn apply(repo: &Repo, bundle: u64) -> Result<Vec<TreeStatus>> {
             TreeStatus::of(tree, state)
         })
         .collect();
-    // A tree gone from the server goes here too, unless this laptop is in
-    // charge; every worktree of the copy is one tether made.
-    if !writer {
-        for gone in before
-            .iter()
-            .filter(|tree| !repo.trees.iter().any(|t| Path::new(&t.path) == tree.path))
-        {
-            let mut remove = git_in(&dir);
-            remove
-                .args(["worktree", "remove", "--force"])
-                .arg(&gone.path);
-            if let Err(err) = run(&mut remove) {
-                eprintln!("tether: could not remove {}: {err:#}", gone.path.display());
-            }
+    // A tree gone from the server goes here too; every worktree of the
+    // copy is one tether made, and none is taken over, as its repository
+    // would be refused.
+    for gone in before
+        .iter()
+        .filter(|tree| !repo.trees.iter().any(|t| Path::new(&t.path) == tree.path))
+    {
+        let mut remove = git_in(&dir);
+        remove
+            .args(["worktree", "remove", "--force"])
+            .arg(&gone.path);
+        if let Err(err) = run(&mut remove) {
+            eprintln!("tether: could not remove {}: {err:#}", gone.path.display());
         }
     }
     run(git_in(&dir).args(["worktree", "prune"]))?;
@@ -650,12 +800,19 @@ fn place(
     tree: &Tree,
     before: &[Worktree],
     home: &Path,
-    writer: bool,
+    taken: &Takeover,
 ) -> Result<(), Placed> {
     let path = Path::new(&tree.path);
     if !in_home(path, home) {
         return Err(Placed::Refused(
             "not a plain path inside this laptop's home".into(),
+        ));
+    }
+    // Whatever is there now, even nothing, as after the tree was removed
+    // here: the path is this laptop's to fill.
+    if taken.has_tree(&tree.path) {
+        return Err(Placed::Refused(
+            "this laptop took over the tree at this path".into(),
         ));
     }
     match made_by(path)? {
@@ -687,11 +844,6 @@ fn place(
         // A tree of another repository on the server at this path before,
         // whose copy goes first.
         Made::Copy(other) => {
-            if writer {
-                return Err(Placed::Refused(
-                    "this laptop is in charge, and a tree of another repository is here".into(),
-                ));
-            }
             let mut remove = git_in(&other);
             remove.args(["worktree", "remove", "--force"]).arg(path);
             run(&mut remove)?;
@@ -707,7 +859,7 @@ fn place(
 }
 
 /// What is at a tree's path.
-enum Made {
+pub(super) enum Made {
     /// Nothing, or an empty folder.
     Nothing,
     /// A worktree of the copy whose git directory this is.
@@ -716,7 +868,7 @@ enum Made {
     Elsewhere,
 }
 
-fn made_by(path: &Path) -> Result<Made> {
+pub(super) fn made_by(path: &Path) -> Result<Made> {
     let meta = match fs::symlink_metadata(path) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Made::Nothing),
         result => result.with_context(|| format!("could not look at {}", path.display()))?,
@@ -816,7 +968,7 @@ fn manifest(source: &str, tree: &str) -> Result<Manifest> {
     let mut folders = Vec::new();
     for template in Settings::load()?.folders {
         let folder = super::folder(&template, tree);
-        if let Some(files) = kept(&folder)? {
+        if let Some(files) = kept(&folder, false)? {
             folders.push(Holding {
                 folder: folder.to_string_lossy().into_owned(),
                 files,
@@ -841,8 +993,9 @@ fn manifest(source: &str, tree: &str) -> Result<Manifest> {
 }
 
 /// Each file in `folder`, never through a link, with its length and the
-/// hash a catch-up compares; `None` when there is no such folder.
-fn kept(folder: &Path) -> Result<Option<Vec<Kept>>> {
+/// hash a catch-up compares, or with `whole`, the hash of all of it; `None`
+/// when there is no such folder.
+pub(super) fn kept(folder: &Path, whole: bool) -> Result<Option<Vec<Kept>>> {
     let mut files = Vec::new();
     let mut dirs = vec![PathBuf::new()];
     while let Some(dir) = dirs.pop() {
@@ -870,8 +1023,13 @@ fn kept(folder: &Path) -> Result<Option<Vec<Kept>>> {
                 continue;
             };
             let len = meta.len();
+            let compared = if whole {
+                len
+            } else {
+                super::compared(path, len)
+            };
             // Gone or cut short since, which the hub then sends whole.
-            let Some(hash) = super::hash_of(&entry.path(), super::compared(path, len))? else {
+            let Some(hash) = super::hash_of(&entry.path(), compared)? else {
                 continue;
             };
             files.push(Kept {
@@ -891,10 +1049,25 @@ fn times_path() -> Result<PathBuf> {
 }
 
 /// When each tree last caught up, by its path.
-fn times() -> Result<BTreeMap<String, u64>> {
-    let path = times_path()?;
-    match fs::read(&path) {
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(BTreeMap::new()),
+pub(super) fn times() -> Result<BTreeMap<String, u64>> {
+    read_json(&times_path()?)
+}
+
+/// Where the trees with a catch-up under way are kept, so one cut off by
+/// the link dropping outlasts this `tether connect`.
+fn catching_up_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("catching-up.json"))
+}
+
+/// The trees with a catch-up under way, by their paths.
+pub(super) fn catching_up() -> Result<BTreeSet<String>> {
+    read_json(&catching_up_path()?)
+}
+
+/// What the JSON file at `path` holds, the default when there is none.
+pub(super) fn read_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match fs::read(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(T::default()),
         result => {
             let bytes = result.with_context(|| format!("could not read {}", path.display()))?;
             serde_json::from_slice(&bytes)
@@ -903,12 +1076,20 @@ fn times() -> Result<BTreeMap<String, u64>> {
     }
 }
 
-fn write_times(times: &BTreeMap<String, u64>) -> Result<()> {
-    let path = times_path()?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
-    }
-    replace(&path, |temp| fs::write(temp, serde_json::to_vec(times)?))
+/// Writes `value` as JSON to `path`, whole or not at all.
+/// Written through to the disk before it is moved into place, and the
+/// move after, so what a takeover records outlasts a power cut.
+pub(super) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let dir = path.parent().context("a record has no folder")?;
+    fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
+    replace(path, |temp| {
+        let mut file = fs::File::create(temp)?;
+        file.write_all(&serde_json::to_vec(value)?)?;
+        file.sync_all()
+    })?;
+    fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("could not write {} to the disk", path.display()))
 }
 
 /// Removes each tree of the copy of `source` that tether made, then the

@@ -29,6 +29,11 @@
 //! from the server's, by the same paths as each save. Nothing of it is kept
 //! between joins, as the hub rarely outlives a laptop's absence.
 //!
+//! While the server is down, `tether takeover` on the laptop makes it the
+//! writer of each tree ([`takeover`]): the laptop writes nothing of the
+//! server's to them from then on, and tells the hub, which sends them
+//! nothing and warns on the server that they are taken over.
+//!
 //! Settings live in `~/.config/tether/mirror.toml`, apart from
 //! `config.toml`, which an older tether would refuse for a key it does not
 //! know: `enabled` on the laptop, `roots` and `folders` on the server.
@@ -40,6 +45,7 @@ mod folders;
 pub mod laptop;
 #[cfg(target_os = "linux")]
 pub mod server;
+pub mod takeover;
 #[cfg(target_os = "linux")]
 mod watch;
 
@@ -54,7 +60,9 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::config;
-use crate::protocol::{Ack, Branch, Hash, Held, Kind, Ref, Remote, Request, TreeStatus, Upstream};
+use crate::protocol::{
+    Ack, Branch, Hash, Held, Kind, Ref, Remote, Request, TreeState, TreeStatus, Upstream,
+};
 
 /// The folder trees are mirrored from when `roots` names none.
 const DEFAULT_ROOT: &str = "~/.treehouse";
@@ -503,21 +511,9 @@ pub fn status() -> Result<()> {
         }
         return Ok(());
     }
-    let Some(stream) = crate::hub::connect(&socket_path()?)? else {
+    let Some(ack) = ask_connect(&Request::MirrorStatus)? else {
         bail!("no laptop is connected to this machine, and tether connect is not running here");
     };
-    stream.set_read_timeout(Some(Request::MirrorStatus.timeout() + crate::hub::MARGIN))?;
-    writeln!(
-        &stream,
-        "{}",
-        serde_json::to_string(&Request::MirrorStatus)?
-    )?;
-    let mut line = String::new();
-    BufReader::new(&stream)
-        .read_line(&mut line)
-        .context("tether connect did not answer")?;
-    let ack: Ack =
-        serde_json::from_str(&line).context("tether connect's answer was not understood")?;
     match (ack.laptop, ack.error) {
         (_, Some(reason)) => bail!("mirror: off: {reason}"),
         (Some(_), None) => println!("mirror: on, {}", count(&ack.trees)),
@@ -528,6 +524,23 @@ pub fn status() -> Result<()> {
     }
     print_trees(&ack.trees, true);
     Ok(())
+}
+
+/// Sends `request` to the `tether connect` running on this laptop, on its
+/// socket, and returns its answer, `None` when none is running.
+fn ask_connect(request: &Request) -> Result<Option<Ack>> {
+    let Some(stream) = crate::hub::connect(&socket_path()?)? else {
+        return Ok(None);
+    };
+    stream.set_read_timeout(Some(request.timeout() + crate::hub::MARGIN))?;
+    writeln!(&stream, "{}", serde_json::to_string(request)?)?;
+    let mut line = String::new();
+    BufReader::new(&stream)
+        .read_line(&mut line)
+        .context("tether connect did not answer")?;
+    serde_json::from_str(&line)
+        .context("tether connect's answer was not understood")
+        .map(Some)
 }
 
 fn name(laptop: Option<String>) -> String {
@@ -558,6 +571,8 @@ fn print_trees(trees: &[TreeStatus], laptop: bool) {
         };
         let stale = if tree.stale {
             "; some files saved on the server may be missing from the laptop until a catch-up"
+        } else if tree.state == TreeState::TakenOver && !laptop {
+            "; work in it on this server blocks handing it back"
         } else {
             ""
         };

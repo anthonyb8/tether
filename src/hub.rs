@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use crate::clipboard::{self, TEXT};
 use crate::images::{self, MAX_IMAGE, Store};
 use crate::link::{Failed, Link, MAX_MESSAGE};
-use crate::protocol::{Ack, Blob, Clip, Hash, Image, Request};
+use crate::protocol::{Ack, Blob, Clip, Hash, Image, Request, Writing};
 use crate::standin::{Answer, Board};
 use crate::{bench, config, screenshots, service, spawn};
 
@@ -359,6 +359,7 @@ impl Hub {
             Request::Fetch { hash } => hub.fetch(&hash),
             Request::Screenshot { image } => hub.screenshot(&machine, &image),
             Request::MirrorStatus => hub.mirror_status_for(&from),
+            Request::MirrorWriting { writing } => hub.mirror_writing(&from, writing),
             _ => Ack::error("the server does not take this request from the laptop"),
         });
         #[cfg(target_os = "linux")]
@@ -645,6 +646,26 @@ impl Hub {
         Ack::error(MIRROR_OFF)
     }
 
+    /// Records the trees the laptop on `link` took over since it joined.
+    fn mirror_writing(&self, link: &Arc<Link>, writing: Vec<Writing>) -> Ack {
+        #[cfg(target_os = "linux")]
+        if let Some(mirror) = &self.mirror {
+            return mirror.taken_over(link, writing);
+        }
+        let _ = (link, writing);
+        Ack::error(MIRROR_OFF)
+    }
+
+    /// The trees the laptop on `link` took over.
+    fn writing(&self, link: &Arc<Link>) -> Vec<Writing> {
+        #[cfg(target_os = "linux")]
+        if let Some(mirror) = &self.mirror {
+            return mirror.writing_for(link);
+        }
+        let _ = link;
+        Vec::new()
+    }
+
     /// One ack per connected laptop, the newest first.
     fn status(&self) -> Vec<Ack> {
         self.laptops
@@ -656,6 +677,7 @@ impl Hub {
                 laptop: Some(laptop.name.clone()),
                 connected_secs: Some(laptop.since.elapsed().as_secs()),
                 upgrade: laptop.upgrade.clone(),
+                writing: self.writing(&laptop.link),
                 ..Ack::ok()
             })
             .collect()

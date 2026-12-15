@@ -111,6 +111,10 @@ pub enum Request {
     /// has a tree of under its roots, so the laptop removes the copy and
     /// its trees, unless it is in charge.
     MirrorGone { repo: String },
+    /// Sent by a laptop to the hub when it takes trees over while linked,
+    /// naming every tree it writes now, as its hello would, so the hub
+    /// stops sending them at once rather than at the next join.
+    MirrorWriting { writing: Vec<Writing> },
 }
 
 /// A BLAKE3 hash, which names an image's bytes wherever they are kept.
@@ -158,6 +162,8 @@ impl Request {
             Request::MirrorCaughtUp { .. } => Duration::from_secs(10),
             // Removes the files of each of the copy's trees.
             Request::MirrorGone { .. } => Duration::from_secs(60),
+            // Records a list.
+            Request::MirrorWriting { .. } => Duration::from_secs(10),
         }
     }
 
@@ -176,7 +182,8 @@ impl Request {
             | Request::MirrorFolder { .. }
             | Request::MirrorManifest { .. }
             | Request::MirrorCaughtUp { .. }
-            | Request::MirrorGone { .. } => Stream::Bulk,
+            | Request::MirrorGone { .. }
+            | Request::MirrorWriting { .. } => Stream::Bulk,
             _ => Stream::Control,
         }
     }
@@ -203,6 +210,7 @@ impl Request {
                 | Request::MirrorManifest { .. }
                 | Request::MirrorCaughtUp { .. }
                 | Request::MirrorGone { .. }
+                | Request::MirrorWriting { .. }
         )
     }
 }
@@ -359,6 +367,19 @@ pub struct Ack {
     /// For a mirror manifest request: what the laptop's copy of the tree
     /// holds; boxed, as every other ack is far smaller.
     pub manifest: Option<Box<Manifest>>,
+    /// For a mirror hello: each tree the laptop has taken over, which the
+    /// hub then sends nothing of; for a status request, the same of the
+    /// laptop named in `laptop`, so the server warns of them.
+    pub writing: Vec<Writing>,
+}
+
+/// A tree a laptop took over while the server was down, so it, not the
+/// server, is the one writing it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Writing {
+    /// The server's git directory for its repository, as [`Repo::source`].
+    pub repo: String,
+    pub tree: String,
 }
 
 /// What a laptop's copy of a tree holds that git on the server cannot
@@ -532,6 +553,8 @@ pub enum TreeState {
     Refused(String),
     /// Why the last copy did not apply.
     Failed(String),
+    /// Taken over by the laptop, which the server sends nothing of.
+    TakenOver,
 }
 
 impl std::fmt::Display for TreeState {
@@ -545,6 +568,7 @@ impl std::fmt::Display for TreeState {
             TreeState::Waiting => write!(f, "waiting to be sent"),
             TreeState::Refused(reason) => write!(f, "left alone: {reason}"),
             TreeState::Failed(reason) => write!(f, "failed: {reason}"),
+            TreeState::TakenOver => write!(f, "taken over by the laptop"),
         }
     }
 }

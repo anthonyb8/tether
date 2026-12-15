@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use common::wire::{
     self, Ack, Change, Have, Held, Holding, Kept, Kind, Length, Manifest, Message, Outside, Ref,
-    Remote, Repo, Request, Tree, TreeState, TreeStatus, Upstream,
+    Remote, Repo, Request, Tree, TreeState, TreeStatus, Upstream, Writing,
 };
 use common::{Sandbox, copy_on_server, stdout};
 
@@ -1678,6 +1678,129 @@ fn held(bytes: &[u8]) -> Option<Held> {
     })
 }
 
+#[test]
+fn a_laptop_that_took_trees_over_is_sent_nothing_of_their_repositories_and_the_server_warns_of_them()
+ {
+    let (sandbox, src, one, copy) = server_with_a_tree("mirror-taken-over");
+    let head = head(&sandbox, &one);
+    // A repository of which nothing is taken over, which still crosses.
+    let lib = sandbox.dir.join("src/lib");
+    fs::create_dir_all(&lib).unwrap();
+    git(&sandbox, &lib, &["init", "-q", "-b", "main"]);
+    commit(&sandbox, &lib, "one");
+    add_tree(
+        &sandbox,
+        &lib,
+        &sandbox.dir.join(".treehouse/lib/1/lib"),
+        Some("feature"),
+    );
+    // And one the laptop took over a tree of that the server no longer
+    // has, which it is not told to remove.
+    let gone = "/srv/gone/.git";
+    let mut laptop = Laptop::start(&sandbox);
+    let (id, request) = laptop.next(Duration::from_secs(5));
+    assert!(
+        matches!(request, Request::MirrorHello { .. }),
+        "{request:?}"
+    );
+    laptop.ack(
+        id,
+        Ack {
+            holding: Some(vec![
+                Have {
+                    source: source(&src),
+                    oids: vec![head],
+                },
+                Have {
+                    source: gone.into(),
+                    oids: Vec::new(),
+                },
+            ]),
+            writing: vec![
+                Writing {
+                    repo: source(&src),
+                    tree: one.to_str().unwrap().into(),
+                },
+                Writing {
+                    repo: gone.into(),
+                    tree: "/srv/gone/1".into(),
+                },
+            ],
+            ..Ack::default()
+        },
+    );
+    let update = laptop.update(&sandbox, &copy, Duration::from_secs(5));
+    assert_eq!(update.repo.source, source(&lib));
+    laptop.catches_up = false;
+    laptop.caught_up();
+
+    // A commit, a save and a transcript on the server, none of which
+    // crosses, nor any catch-up of the tree.
+    commit(&sandbox, &one, "two");
+    fs::write(one.join("notes"), "server\n").unwrap();
+    let folder = transcripts(&sandbox, &one);
+    fs::create_dir_all(&folder).unwrap();
+    append(&folder.join("s.jsonl"), "{}\n");
+    if let Some((_, request)) = laptop.recv(Duration::from_secs(3)) {
+        panic!("the hub sent a laptop in charge {request:?}");
+    }
+
+    wait_for_mirror_status(&sandbox, &|status| {
+        status.contains(&format!(
+            "{}: on feature at {}, taken over by the laptop; work in it on this server blocks handing it back",
+            one.display(),
+            &self::head(&sandbox, &one)[..10]
+        ))
+    });
+    let status = stdout(&sandbox.run(&["status"]));
+    for tree in [one.to_str().unwrap(), "/srv/gone/1"] {
+        assert!(
+            status.contains(&format!(
+                "mac has taken over {tree}; work in it on this server blocks handing it back"
+            )),
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn a_laptop_that_takes_a_tree_over_while_joined_is_sent_nothing_of_it_from_then() {
+    let (sandbox, src, one, copy) = server_with_a_tree("mirror-taken-over-joined");
+    let mut laptop = Laptop::start(&sandbox);
+    laptop.hello(&sandbox, Some(Vec::new()));
+    laptop.update(&sandbox, &copy, Duration::from_secs(5));
+    laptop.catches_up = false;
+    laptop.caught_up();
+
+    let request = Request::MirrorWriting {
+        writing: vec![Writing {
+            repo: source(&src),
+            tree: one.to_str().unwrap().into(),
+        }],
+    };
+    let frame = wire::frame_on(wire::BULK, &Message::Request { id: 1, request });
+    laptop.to_relay.write_all(&frame).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let warning = format!(
+        "mac has taken over {}; work in it on this server blocks handing it back",
+        one.display()
+    );
+    loop {
+        let status = stdout(&sandbox.run(&["status"]));
+        if status.contains(&warning) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status}");
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    commit(&sandbox, &one, "two");
+    fs::write(one.join("notes"), "server\n").unwrap();
+    if let Some((_, request)) = laptop.recv(Duration::from_secs(3)) {
+        panic!("the hub sent a laptop in charge {request:?}");
+    }
+}
+
 /// Waits for the hub to exit, as it does a moment after its last laptop
 /// leaves, so the next laptop to join starts a new one.
 fn hub_gone(sandbox: &Sandbox) {
@@ -2224,6 +2347,8 @@ impl Connect {
             sandbox.dir.join("from-laptop"),
         );
         for fifo in [&to, &from] {
+            // Left by a connect before, as after a reboot.
+            let _ = fs::remove_file(fifo);
             let made = Command::new("mkfifo").arg(fifo).status().unwrap();
             assert!(made.success());
         }
@@ -2324,6 +2449,51 @@ impl Drop for Connect {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Where the laptop keeps the trees it took over.
+fn takeover(sandbox: &Sandbox) -> PathBuf {
+    sandbox.dir.join(".local/state/tether/mirror/takeover.json")
+}
+
+/// Takes over every tree on the laptop, without asking whether the server
+/// is up, and returns what it printed.
+fn take_over(sandbox: &Sandbox, connect: &mut Connect) -> String {
+    take_over_with(sandbox, connect, &["takeover", "--force"]).0
+}
+
+/// Runs `args`, a takeover that takes trees over, answering the request
+/// the laptop's `tether connect` sends the server for it, and returns what
+/// it printed and the trees the request named.
+fn take_over_with(
+    sandbox: &Sandbox,
+    connect: &mut Connect,
+    args: &[&str],
+) -> (String, Vec<Writing>) {
+    let takeover = sandbox
+        .tether(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let Message::Request {
+        id,
+        request: Request::MirrorWriting { writing },
+    } = connect.next()
+    else {
+        panic!("expected the trees the laptop writes now");
+    };
+    let frame = wire::frame_on(
+        wire::BULK,
+        &Message::Ack {
+            id,
+            ack: Ack::default(),
+        },
+    );
+    connect.to.write_all(&frame).unwrap();
+    let out = takeover.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", common::stderr(&out));
+    (stdout(&out), writing)
 }
 
 /// A laptop with the mirror on, its `tether connect` greeted by the
@@ -2732,7 +2902,7 @@ fn a_laptop_writes_each_saved_file_into_its_tree_and_nothing_outside_it() {
     });
     assert!(ack.error.is_some(), "{ack:?}");
     assert!(!theirs.join("notes").exists());
-    fs::write(sandbox.dir.join(".local/state/tether/mirror/writer"), "").unwrap();
+    take_over(&sandbox, &mut connect);
     let ack = files(
         &mut connect,
         vec![Change::File {
@@ -2913,7 +3083,7 @@ fn a_laptop_appends_only_at_its_copys_length_and_only_in_a_folder_its_templates_
     assert!(!run.exists());
 
     // Nor while the laptop is in charge.
-    fs::write(sandbox.dir.join(".local/state/tether/mirror/writer"), "").unwrap();
+    take_over(&sandbox, &mut connect);
     let ack = send(
         &mut connect,
         &one,
@@ -3114,8 +3284,7 @@ fn a_laptop_lists_what_its_tree_holds_outside_head_records_its_catch_up_and_remo
     );
 
     // Neither listed nor removed while this laptop is in charge.
-    let writer = sandbox.dir.join(".local/state/tether/mirror/writer");
-    fs::write(&writer, "").unwrap();
+    take_over(&sandbox, &mut connect);
     assert!(ask(&mut connect).error.is_some());
     let gone = |connect: &mut Connect| {
         connect.request(Request::MirrorGone {
@@ -3127,7 +3296,7 @@ fn a_laptop_lists_what_its_tree_holds_outside_head_records_its_catch_up_and_remo
 
     // Gone from the server: the tree and the copy go, and only those, so a
     // folder of the user's now at a tree's path stays.
-    fs::remove_file(&writer).unwrap();
+    fs::remove_file(takeover(&sandbox)).unwrap();
     fs::remove_dir_all(&nine).unwrap();
     fs::create_dir_all(&nine).unwrap();
     fs::write(nine.join("notes"), "mine\n").unwrap();
@@ -3137,4 +3306,552 @@ fn a_laptop_lists_what_its_tree_holds_outside_head_records_its_catch_up_and_remo
     let repos = sandbox.dir.join(".local/state/tether/mirror/repos");
     assert_eq!(fs::read_dir(&repos).unwrap().count(), 0);
     assert_eq!(fs::read_to_string(nine.join("notes")).unwrap(), "mine\n");
+}
+
+/// Writes a Claude transcript `id` in `folder`, last on `branch`, with
+/// `prompt` typed first, after a line Claude marks as meta and a command's
+/// wrapper, neither of which is a title, changed `hours` ago.
+fn session(folder: &Path, id: &str, branch: &str, prompt: &str, hours: u64) {
+    fs::create_dir_all(folder).unwrap();
+    let path = folder.join(format!("{id}.jsonl"));
+    let lines = [
+        serde_json::json!({"type": "user", "isMeta": true, "gitBranch": "main",
+            "message": {"role": "user", "content": "Caveat: the messages below were generated by the user while running local commands."}}),
+        serde_json::json!({"type": "user", "gitBranch": "main",
+            "message": {"role": "user", "content": "<command-name>/clear</command-name>"}}),
+        serde_json::json!({"type": "user", "gitBranch": branch,
+            "message": {"role": "user", "content": prompt}}),
+        serde_json::json!({"type": "assistant", "gitBranch": branch,
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "on it"}]}}),
+    ];
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    fs::write(&path, text).unwrap();
+    aged(&path, hours);
+}
+
+/// Makes the file at `path` last changed `hours` ago.
+fn aged(path: &Path, hours: u64) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(hours * 3600))
+        .unwrap();
+}
+
+/// The wall clock in whole seconds since the Unix epoch, as tether records
+/// times.
+fn secs_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// The git tree of every file in `tree` that git does not ignore, worked
+/// out here as handback works it out on the server.
+fn working_tree(sandbox: &Sandbox, tree: &Path) -> String {
+    let index = sandbox.dir.join("test.index");
+    let _ = fs::remove_file(&index);
+    for args in [&["add", "-A"][..], &["write-tree"]] {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(tree)
+            .args(args)
+            .env("GIT_INDEX_FILE", &index)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        if args == ["write-tree"] {
+            return String::from_utf8(out.stdout).unwrap().trim_end().to_owned();
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn a_takeover_lists_each_tree_with_its_sessions_and_refuses_the_servers_changes_after_a_restart() {
+    let started = secs_now();
+    let (sandbox, src, mut connect) = laptop("mirror-takeover");
+    let (one, two, three) = (
+        tree(&sandbox, "1"),
+        tree(&sandbox, "2"),
+        tree(&sandbox, "3"),
+    );
+    let head = head(&sandbox, &src);
+    let repo = sent(
+        &src,
+        &head,
+        vec![
+            at(&one, Some("main"), &head),
+            at(&two, None, &head),
+            at(&three, None, &head),
+        ],
+    );
+    let ack = connect.mirror(&sandbox, &src, &repo, &["main"]);
+    assert_eq!(ack.error, None, "{ack:?}");
+    // The first caught up; the second caught up, then a catch-up of it is
+    // cut off by the link dropping; the third never caught up.
+    let tree_of = |tree: &Path| tree.to_str().unwrap().to_owned();
+    for tree in [&one, &two] {
+        let ack = connect.request(Request::MirrorCaughtUp {
+            repo: repo.source.clone(),
+            tree: tree_of(tree),
+        });
+        assert_eq!(ack.error, None, "{ack:?}");
+    }
+    let ack = connect.request(Request::MirrorManifest {
+        repo: repo.source.clone(),
+        tree: tree_of(&two),
+    });
+    assert_eq!(ack.error, None, "{ack:?}");
+
+    // Six sessions on the first tree's branch, one named, one on another
+    // branch, and one with nothing said in it yet.
+    let folder = transcripts(&sandbox, &one);
+    for n in 1..=6 {
+        session(
+            &folder,
+            &format!("s{n}"),
+            "main",
+            &format!("prompt {n}"),
+            7 - n,
+        );
+    }
+    fs::create_dir_all(folder.join("s6")).unwrap();
+    fs::write(
+        folder.join("s6/custom-title.json"),
+        "{\"customTitle\":\"Fix the \\u001b[2J  login\",\"by\":\"user\"}",
+    )
+    .unwrap();
+    // The fifth named in its transcript, as Claude's `/rename` names it.
+    let s5 = folder.join("s5.jsonl");
+    append(
+        &s5,
+        "{\"type\":\"custom-title\",\"customTitle\":\"Named here\",\"sessionId\":\"s5\"}\n",
+    );
+    aged(&s5, 2);
+    session(&folder, "elsewhere", "feature", "not here", 0);
+    // A session whose name would put terminal commands in the line printed
+    // to run it, which is left out.
+    session(&folder, "s\u{1b}]0;x\u{7}", "main", "not shown", 0);
+    // A session on this branch with nothing said in it.
+    fs::write(
+        folder.join("empty.jsonl"),
+        "{\"type\":\"system\",\"gitBranch\":\"main\",\"content\":\"started\"}\n",
+    )
+    .unwrap();
+    // Work on the server's tree that the laptop holds, which the takeover
+    // leaves as it is, neither staged nor unstaged.
+    fs::write(one.join("README"), "edited\n").unwrap();
+    fs::write(one.join("new.rs"), "fn main() {}\n").unwrap();
+    let status = git(&sandbox, &one, &["status", "--porcelain"]);
+    assert_eq!(status, " M README\n?? new.rs");
+
+    let (out, mut writing) = take_over_with(&sandbox, &mut connect, &["takeover", "--force"]);
+    assert_eq!(git(&sandbox, &one, &["status", "--porcelain"]), status);
+    // Told the server at once, over the link `tether connect` keeps up.
+    writing.sort_by(|a, b| a.tree.cmp(&b.tree));
+    assert_eq!(
+        writing,
+        [&one, &two, &three].map(|tree| Writing {
+            repo: repo.source.clone(),
+            tree: tree_of(tree),
+        })
+    );
+    // Contact was when the server's hello arrived, which was after this
+    // test started, however long the steps since took.
+    let since = secs_now() - started;
+    let contact = out.lines().nth(2).unwrap_or_default();
+    let ago: u64 = contact
+        .strip_prefix("last in touch with the server: ")
+        .and_then(|ago| ago.strip_suffix(" s ago"))
+        .and_then(|secs| secs.parse().ok())
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(ago <= since, "{ago} s ago, {since} s into the test: {out}");
+    let expected = format!(
+        "this laptop has taken over 3 trees
+the server's changes are not applied to them here until they are handed back
+{contact}
+
+{}, on main
+  in the tree, carry on with:
+    claude --resume s6   # Fix the [2J login, 1 h ago
+    claude --resume s5   # Named here, 2 h ago
+    claude --resume s4   # prompt 4, 3 h ago
+    claude --resume s3   # prompt 3, 4 h ago
+    claude --resume s2   # prompt 2, 5 h ago
+    and 1 older
+
+{}, detached
+  not fully caught up when the link dropped, so the server's last changes may be missing
+  no Claude sessions on this branch
+
+{}, detached
+  not fully caught up when the link dropped, so the server's last changes may be missing
+  no Claude sessions on this branch
+
+to run the app, `keel stack up` in its tree
+",
+        one.display(),
+        two.display(),
+        three.display()
+    );
+    assert_eq!(out, expected);
+
+    // How each tree stood, for handing it back.
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(takeover(&sandbox)).unwrap()).unwrap();
+    let baseline = &record["trees"][tree_of(&one)]["baseline"];
+    assert_eq!(baseline["head"], head.as_str());
+    assert_eq!(baseline["branch"], "main");
+    assert_eq!(baseline["tree"], working_tree(&sandbox, &one).as_str());
+    let files = &baseline["folders"][0]["files"];
+    let s6 = files
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["path"] == "s6.jsonl")
+        .unwrap();
+    let bytes = fs::read(folder.join("s6.jsonl")).unwrap();
+    assert_eq!(s6["len"], bytes.len());
+    assert_eq!(s6["hash"], blake3::hash(&bytes).to_hex().as_str());
+
+    // The server's changes are refused, before and after a restart, which
+    // tells the server which trees it no longer writes.
+    for restarted in [false, true] {
+        if restarted {
+            drop(connect);
+            connect = Connect::start(&sandbox);
+            let ack = connect.hello(sandbox.dir.to_str().unwrap());
+            let mut writing = ack.writing;
+            writing.sort_by(|a, b| a.tree.cmp(&b.tree));
+            assert_eq!(
+                writing,
+                [&one, &two, &three].map(|tree| Writing {
+                    repo: repo.source.clone(),
+                    tree: tree_of(tree),
+                })
+            );
+        }
+        // Under its own path, and under the same path spelled otherwise.
+        for tree in [tree_of(&one), format!("{}/", one.display())] {
+            let ack = connect.request(Request::MirrorFiles {
+                repo: repo.source.clone(),
+                tree,
+                changes: vec![Change::File {
+                    path: "README".into(),
+                    data: pack(b"server\n"),
+                    exec: false,
+                }],
+            });
+            assert!(ack.error.is_some(), "{ack:?}");
+        }
+        // Nor is any of a bundle of its repository kept.
+        let ack = connect.request(Request::MirrorPiece {
+            repo: repo.source.clone(),
+            offset: 0,
+            data: b"# v2 git bundle\n".to_vec(),
+        });
+        assert!(ack.error.is_some(), "{ack:?}");
+        let spool = sandbox.dir.join(".local/state/tether/mirror/spool");
+        assert_eq!(fs::read_dir(&spool).unwrap().count(), 0);
+        assert_eq!(fs::read_to_string(one.join("README")).unwrap(), "edited\n");
+        assert_eq!(git_head(&one), head);
+    }
+
+    // `tether mirror status` here shows them taken over, whatever the hub
+    // says of them.
+    let status = sandbox
+        .tether(&["mirror", "status"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let Message::Request {
+        id,
+        request: Request::MirrorStatus,
+    } = connect.next()
+    else {
+        panic!("expected a mirror status request");
+    };
+    let frame = wire::frame(&Message::Ack {
+        id,
+        ack: Ack {
+            laptop: Some("mac".into()),
+            trees: vec![TreeStatus {
+                path: tree_of(&one),
+                branch: Some("main".into()),
+                oid: head.clone(),
+                state: TreeState::InStep,
+                stale: false,
+                skipped: Vec::new(),
+                caught_up: None,
+            }],
+            ..Ack::default()
+        },
+    });
+    connect.to.write_all(&frame).unwrap();
+    let status = stdout(&status.wait_with_output().unwrap());
+    assert!(
+        status.contains(&format!(
+            "{}: on main at {}, taken over by the laptop",
+            one.display(),
+            &head[..10]
+        )),
+        "{status}"
+    );
+
+    // Taking over again keeps each baseline as it was, tells the server
+    // nothing, and lists the trees again.
+    fs::write(one.join("README"), "edited again\n").unwrap();
+    let recorded = fs::read(takeover(&sandbox)).unwrap();
+    let again = sandbox.run(&["takeover"]);
+    assert!(again.status.success(), "{}", common::stderr(&again));
+    let again = stdout(&again);
+    assert!(
+        again.starts_with("this laptop has already taken over 3 trees\n"),
+        "{again}"
+    );
+    assert!(again.contains("claude --resume s6"), "{again}");
+    assert_eq!(fs::read(takeover(&sandbox)).unwrap(), recorded);
+    assert!(connect.from.try_recv().is_err());
+}
+
+#[test]
+fn a_bundle_half_across_when_the_laptop_takes_over_is_not_applied_and_its_tree_is_marked_behind() {
+    let (sandbox, src, mut connect) = laptop("mirror-takeover-bundle");
+    let one = tree(&sandbox, "1");
+    let head = head(&sandbox, &src);
+    let repo = sent(&src, &head, vec![at(&one, Some("main"), &head)]);
+    let ack = connect.mirror(&sandbox, &src, &repo, &["main"]);
+    assert_eq!(ack.error, None, "{ack:?}");
+    let ack = connect.request(Request::MirrorCaughtUp {
+        repo: repo.source.clone(),
+        tree: one.to_str().unwrap().into(),
+    });
+    assert_eq!(ack.error, None, "{ack:?}");
+
+    // A commit on the server, whose bundle has crossed but not been
+    // applied when the link drops.
+    commit(&sandbox, &src, "two");
+    let moved = self::head(&sandbox, &src);
+    let bundle = sandbox.dir.join("server.bundle");
+    git(
+        &sandbox,
+        &src,
+        &["bundle", "create", "-q", bundle.to_str().unwrap(), "main"],
+    );
+    let data = fs::read(&bundle).unwrap();
+    let ack = connect.request(Request::MirrorPiece {
+        repo: repo.source.clone(),
+        offset: 0,
+        data: data.clone(),
+    });
+    assert_eq!(ack.error, None, "{ack:?}");
+
+    let out = take_over(&sandbox, &mut connect);
+    assert!(
+        out.contains(&format!(
+            "{}, on main\n  not fully caught up when the link dropped",
+            one.display()
+        )),
+        "{out}"
+    );
+    let ack = connect.request(Request::Mirror {
+        repo: sent(&src, &moved, vec![at(&one, Some("main"), &moved)]),
+        bundle: data.len() as u64,
+    });
+    assert!(ack.error.is_some(), "{ack:?}");
+    assert_eq!(git_head(&one), head);
+}
+
+#[test]
+fn a_takeover_with_the_server_reachable_warns_and_takes_nothing_over_without_force() {
+    let (sandbox, src, mut connect) = laptop("mirror-takeover-reachable");
+    let one = tree(&sandbox, "1");
+    let head = head(&sandbox, &src);
+    let repo = sent(&src, &head, vec![at(&one, Some("main"), &head)]);
+    let ack = connect.mirror(&sandbox, &src, &repo, &["main"]);
+    assert_eq!(ack.error, None, "{ack:?}");
+    let refused = |sandbox: &Sandbox, why: &str| {
+        let out = sandbox.run(&["takeover"]);
+        assert!(!out.status.success());
+        let said = common::stderr(&out);
+        assert!(said.contains("the server is still reachable: "), "{said}");
+        assert!(said.contains(why), "{said}");
+        assert!(said.contains("Pass --force"), "{said}");
+        assert!(!takeover(sandbox).exists());
+    };
+
+    // The server answers ssh.
+    sandbox.fake("ssh", "exit 0");
+    refused(&sandbox, "devbox answers ssh");
+    // Asked of the configured host, never waiting on a prompt; how
+    // long it waits is the stalled probe's test.
+    let probe = sandbox.calls("ssh");
+    let asked = probe.lines().last().unwrap_or_default();
+    assert!(
+        asked.ends_with(" devbox true") && asked.contains("-o BatchMode=yes"),
+        "{probe}"
+    );
+
+    // tether connect says it is connected, so ssh is not asked.
+    let state = sandbox.dir.join("run/tether-connect.json");
+    let running = fs::read_to_string(&state).unwrap();
+    let mut connected: serde_json::Value = serde_json::from_str(&running).unwrap();
+    connected["pid"] = std::process::id().into();
+    connected["connected_since"] = 1.into();
+    fs::write(&state, connected.to_string()).unwrap();
+    refused(&sandbox, "tether connect is connected to devbox");
+    assert_eq!(sandbox.calls("ssh"), probe);
+    fs::write(&state, running).unwrap();
+
+    // The server does not answer, as when it or this laptop is offline.
+    sandbox.fake("ssh", "exit 255");
+    take_over_with(&sandbox, &mut connect, &["takeover"]);
+    assert!(takeover(&sandbox).exists());
+
+    // With --force, the server is not asked.
+    fs::remove_file(takeover(&sandbox)).unwrap();
+    sandbox.fake("ssh", "exit 0");
+    let asked = sandbox.calls("ssh");
+    take_over(&sandbox, &mut connect);
+    assert_eq!(sandbox.calls("ssh"), asked);
+}
+
+/// The lock the laptop's mirror writes and `tether takeover` take turns on.
+fn takeover_lock(sandbox: &Sandbox) -> fs::File {
+    let path = sandbox.dir.join(".local/state/tether/mirror/takeover.lock");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .unwrap()
+}
+
+#[test]
+fn a_takeover_waits_for_a_write_under_way_and_a_write_waits_for_a_takeover() {
+    let (sandbox, src, mut connect) = laptop("mirror-takeover-turns");
+    let one = tree(&sandbox, "1");
+    let head = head(&sandbox, &src);
+    let repo = sent(&src, &head, vec![at(&one, Some("main"), &head)]);
+    let ack = connect.mirror(&sandbox, &src, &repo, &["main"]);
+    assert_eq!(ack.error, None, "{ack:?}");
+
+    // While a takeover holds the lock, a write waits for it to finish.
+    let held = takeover_lock(&sandbox);
+    held.lock().unwrap();
+    let id = connect.id;
+    connect.id += 1;
+    let request = Request::MirrorFiles {
+        repo: repo.source.clone(),
+        tree: one.to_str().unwrap().into(),
+        changes: vec![Change::File {
+            path: "README".into(),
+            data: pack(b"server\n"),
+            exec: false,
+        }],
+    };
+    let frame = wire::frame_on(wire::BULK, &Message::Request { id, request });
+    connect.to.write_all(&frame).unwrap();
+    assert!(
+        connect.from.recv_timeout(Duration::from_secs(1)).is_err(),
+        "the write did not wait for the takeover"
+    );
+    drop(held);
+    match connect.next() {
+        Message::Ack { id: acked, ack } if acked == id => assert_eq!(ack.error, None, "{ack:?}"),
+        other => panic!("expected the ack to {id}, got {other:?}"),
+    }
+    assert_eq!(fs::read_to_string(one.join("README")).unwrap(), "server\n");
+
+    // While a write holds it, a takeover waits before it records anything.
+    let held = takeover_lock(&sandbox);
+    held.lock_shared().unwrap();
+    let takeover_run = sandbox
+        .tether(&["takeover", "--force"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_secs(1));
+    assert!(
+        !takeover(&sandbox).exists(),
+        "the takeover did not wait for the write"
+    );
+    drop(held);
+    let Message::Request {
+        id,
+        request: Request::MirrorWriting { .. },
+    } = connect.next()
+    else {
+        panic!("expected the trees the laptop writes now");
+    };
+    let frame = wire::frame_on(
+        wire::BULK,
+        &Message::Ack {
+            id,
+            ack: Ack::default(),
+        },
+    );
+    connect.to.write_all(&frame).unwrap();
+    let out = takeover_run.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", common::stderr(&out));
+    assert!(takeover(&sandbox).exists());
+}
+
+#[test]
+fn a_path_taken_over_is_not_filled_with_another_repositorys_tree_even_once_emptied() {
+    let (sandbox, src, mut connect) = laptop("mirror-takeover-place");
+    let one = tree(&sandbox, "1");
+    let head = head(&sandbox, &src);
+    let repo = sent(&src, &head, vec![at(&one, Some("main"), &head)]);
+    let ack = connect.mirror(&sandbox, &src, &repo, &["main"]);
+    assert_eq!(ack.error, None, "{ack:?}");
+    take_over(&sandbox, &mut connect);
+
+    // The tree removed here, and another repository on the server with a
+    // tree at its path.
+    fs::remove_dir_all(&one).unwrap();
+    let lib = sandbox.dir.join("src/lib");
+    fs::create_dir_all(&lib).unwrap();
+    git(&sandbox, &lib, &["init", "-q", "-b", "main"]);
+    commit(&sandbox, &lib, "one");
+    let lib_head = self::head(&sandbox, &lib);
+    let other = sent(&lib, &lib_head, vec![at(&one, Some("main"), &lib_head)]);
+    let ack = connect.mirror(&sandbox, &lib, &other, &["main"]);
+    assert_eq!(ack.error, None, "{ack:?}");
+    assert!(
+        matches!(
+            ack.trees.as_slice(),
+            [TreeStatus {
+                state: TreeState::Refused(_),
+                ..
+            }]
+        ),
+        "{ack:?}"
+    );
+    assert!(!one.exists());
+}
+
+#[test]
+fn a_takeover_whose_ssh_probe_stalls_counts_the_server_as_down_within_seconds() {
+    let (sandbox, src, mut connect) = laptop("mirror-takeover-stall");
+    let one = tree(&sandbox, "1");
+    let head = head(&sandbox, &src);
+    let repo = sent(&src, &head, vec![at(&one, Some("main"), &head)]);
+    let ack = connect.mirror(&sandbox, &src, &repo, &["main"]);
+    assert_eq!(ack.error, None, "{ack:?}");
+    // A server that took the connection and then never answered.
+    sandbox.fake("ssh", "exec sleep 30");
+    let started = Instant::now();
+    take_over_with(&sandbox, &mut connect, &["takeover"]);
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(takeover(&sandbox).exists());
 }

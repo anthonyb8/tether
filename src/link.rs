@@ -148,6 +148,9 @@ pub struct Link {
     bytes: AtomicU64,
     /// The mirror's frame bytes carried each way.
     mirror_bytes: AtomicU64,
+    /// When the last frame arrived from the other side, in seconds since
+    /// the Unix epoch, 0 before the first.
+    received: AtomicU64,
 }
 
 /// Which count a message's bytes go to.
@@ -209,6 +212,7 @@ impl Link {
             next_id: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             mirror_bytes: AtomicU64::new(0),
+            received: AtomicU64::new(0),
         });
         let writing = Arc::clone(&link);
         thread::spawn(move || writing.write_frames(BufWriter::new(writer)));
@@ -249,6 +253,12 @@ impl Link {
         self.mirror_bytes.load(Ordering::SeqCst)
     }
 
+    /// When the last frame arrived from the other side, in seconds since
+    /// the Unix epoch, 0 before the first.
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::SeqCst)
+    }
+
     /// Reads frames until the other side goes away, passing acks to the
     /// requests waiting for them and each request to `handle` on a thread of
     /// its own, so a slow one holds up nothing else. Then closes the link.
@@ -280,6 +290,7 @@ impl Link {
                 break;
             }
             *frames += 1;
+            self.received.store(crate::state::now(), Ordering::SeqCst);
             if head[0] & MORE != 0 {
                 self.show("received", stream, len, true, None);
                 continue;

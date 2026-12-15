@@ -86,6 +86,12 @@ pub enum Command {
         #[command(subcommand)]
         action: MirrorAction,
     },
+    /// On the laptop, while the server is down, carry on with every mirrored tree here
+    Takeover {
+        /// Take over even though the server is still reachable
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -183,6 +183,27 @@ A folder at a tree's path that tether did not make, any folder whose `.git` does
 With `enabled` unset, nothing is sent to the laptop.
 The server's side runs only on Linux.
 
+## Take over on the laptop when the server is down
+
+```sh
+tether takeover          # on the laptop: carry on with every mirrored tree here
+tether takeover --force  # the same, though the server still answers
+```
+
+`takeover` makes the laptop the writer of every tree the mirror holds there, and lists each with the `claude --resume` commands to carry on with, to run in the tree.
+It first checks the server is down: when `tether connect` says it is connected, or the server answers `ssh <host> true` within 10 seconds all told, it warns and takes nothing over without `--force`, since the two would then go on apart.
+A laptop that is offline itself reaches nothing, which counts as the server being down.
+It runs with or without `tether connect`, as after the laptop restarts, and leaves a running one as it is, so the clipboard and the proxy carry on.
+It prints when the laptop was last in touch with the server, the time the last message arrived from it, which `tether connect` writes down about every 30 seconds while the link is up, so a laptop waking from sleep does not count its wake, and marks a tree that was not fully caught up when the link dropped, as when a catch-up or a bundle was cut off part way.
+Each tree lists its Claude sessions last on its current branch with something said in them, newest first, at most 5 and how many older, each with its title, or its first prompt, and how long ago it last changed.
+Sessions are read from the folder the laptop's first `folders` template names, `~/.claude/projects/{key}` by default.
+To run the app, `keel stack up` in its tree; tether does not start it.
+What is taken over is kept in `~/.local/state/tether/mirror/takeover.json`, written through to the disk, so it outlasts `tether connect`, a reboot and a power cut, with how each tree stood: its HEAD, branch, the git tree of its working files not ignored, and the length and BLAKE3 hash of each file in its folders, which handing it back compares with the server's.
+From then on the laptop writes nothing of the server's to those trees or their repositories, and tells the hub each time it joins, so a server that comes back sends them nothing, and `tether status` and `tether mirror status` there warn that the laptop has taken each over and that work in it on the server blocks handing it back.
+When `tether connect` is still linked to the server, as with `--force`, `takeover` tells the server through it at once rather than at the next join.
+Running `takeover` again changes nothing and lists the trees again; a tree mirrored since is taken over then.
+A takeover waits for a write of the server's already under way on the laptop to finish before it records how the trees stand, and none starts after it.
+
 ## Share a port with your phone
 
 On the server, with a dev server on port 5173:

@@ -65,6 +65,7 @@ fn main() -> ExitCode {
         Command::Mirror { action } => match action {
             MirrorAction::Status => mirror::status(),
         },
+        Command::Takeover { force } => mirror::takeover::takeover(force),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

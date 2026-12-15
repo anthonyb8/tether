@@ -199,6 +199,12 @@ pub fn status() -> Result<()> {
         if let Some(upgrade) = ack.upgrade {
             println!("{upgrade}");
         }
+        for writing in ack.writing {
+            println!(
+                "{laptop} has taken over {}; work in it on this server blocks handing it back",
+                writing.tree
+            );
+        }
     }
     // A hub answered, so this is the server.
     println!("{}", crate::standin::status());

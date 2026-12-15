@@ -20,6 +20,10 @@
 //! unseen, the laptop's copy of the tree catches up: the laptop lists what
 //! it holds outside HEAD and in the tree's folders, and only what differs
 //! from the server's goes, by the same batches as a save.
+//!
+//! A laptop that took a tree over says so as it joins, and is sent nothing
+//! of that tree or its repository from then: no update, file, folder,
+//! catch-up or removal.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -41,7 +45,7 @@ use crate::hub::answer;
 use crate::link::{Failed, Link};
 use crate::protocol::{
     Ack, Blob, Change, Hash, Have, Held, Holding, Kept, Kind, Length, Repo, Request, TreeState,
-    TreeStatus,
+    TreeStatus, Writing,
 };
 
 /// The most of a bundle one request carries: far under the link's
@@ -124,6 +128,10 @@ struct Peer {
     link: Arc<Link>,
     /// Why nothing is sent to it, `None` while the mirror is on.
     off: Option<String>,
+    /// The trees it took over as the server was down, which it writes now,
+    /// so nothing of them or their repositories is sent to it; said as it
+    /// joins, and again when it takes trees over while joined.
+    writing: Mutex<Vec<Writing>>,
     repos: Mutex<HashMap<String, Sync>>,
     /// Each tree's files, by its path.
     files: Mutex<HashMap<String, Files>>,
@@ -131,6 +139,20 @@ struct Peer {
     folders: Mutex<HashMap<String, Folder>>,
     /// Its large messages on their way now.
     slots: Slots,
+}
+
+impl Peer {
+    /// Whether it took over a tree of the repository at `repo`, whose
+    /// branches it moves now.
+    fn writes_repo(&self, repo: &str) -> bool {
+        let writing = self.writing.lock().unwrap();
+        writing.iter().any(|writing| writing.repo == repo)
+    }
+
+    fn writes_tree(&self, tree: &str) -> bool {
+        let writing = self.writing.lock().unwrap();
+        writing.iter().any(|writing| writing.tree == tree)
+    }
 }
 
 /// A count of messages on their way to one laptop, held to [`IN_FLIGHT`].
@@ -283,6 +305,7 @@ impl Server {
             }),
             "the laptop",
         );
+        let writing = ack.writing;
         let (off, haves) = match (ack.error, ack.holding) {
             (Some(reason), _) => (Some(reason), Vec::new()),
             (None, None) => (
@@ -300,6 +323,7 @@ impl Server {
             name,
             link,
             off,
+            writing: Mutex::new(writing),
             repos: Mutex::new(
                 haves
                     .into_iter()
@@ -369,7 +393,7 @@ impl Server {
             return;
         }
         for source in held {
-            if self.source(&source).is_some() {
+            if self.source(&source).is_some() || peer.writes_repo(&source) {
                 continue;
             }
             // Its tree is still under the roots, which says it is not gone,
@@ -469,13 +493,22 @@ impl Server {
             .collect()
     }
 
+    /// The laptops with the mirror on that did not take over `tree`, which
+    /// its changes go to.
+    fn sending(&self, tree: &str) -> Vec<Arc<Peer>> {
+        self.on()
+            .into_iter()
+            .filter(|peer| !peer.writes_tree(tree))
+            .collect()
+    }
+
     /// Sends what a burst of saves in `tree` touched, by paths in it, to
     /// every laptop with the mirror on.
     pub fn saved(self: &Arc<Self>, tree: &Path, touched: BTreeSet<PathBuf>) {
         let Some(key) = tree.to_str() else {
             return;
         };
-        for peer in self.on() {
+        for peer in self.sending(key) {
             peer.files
                 .lock()
                 .unwrap()
@@ -494,7 +527,7 @@ impl Server {
         let Some(key) = tree.to_str() else {
             return;
         };
-        for peer in self.on() {
+        for peer in self.sending(key) {
             peer.files
                 .lock()
                 .unwrap()
@@ -517,8 +550,12 @@ impl Server {
     }
 
     /// The repository whose tree `tree` is, when `peer` has its copy of the
-    /// tree in place, which files are written into.
+    /// tree in place, which files are written into, and did not take it
+    /// over.
     fn placed(&self, peer: &Peer, tree: &str) -> Option<Arc<Source>> {
+        if peer.writes_tree(tree) {
+            return None;
+        }
         let source = self
             .repos
             .lock()
@@ -845,7 +882,7 @@ impl Server {
         let Some(key) = folder.to_str() else {
             return;
         };
-        for peer in self.on() {
+        for peer in self.sending(tree) {
             {
                 let mut folders = peer.folders.lock().unwrap();
                 let state = folders
@@ -865,7 +902,7 @@ impl Server {
         let Some(key) = folder.to_str() else {
             return;
         };
-        for peer in self.on() {
+        for peer in self.sending(tree) {
             peer.folders
                 .lock()
                 .unwrap()
@@ -1257,8 +1294,12 @@ impl Server {
     }
 
     /// Sends `key` to `peer` on a thread of its own, or, when one is
-    /// already crossing, once it has.
+    /// already crossing, once it has; never when `peer` took over a tree
+    /// of it.
     fn kick(self: &Arc<Self>, peer: &Arc<Peer>, key: &str) {
+        if peer.writes_repo(key) {
+            return;
+        }
         let mut repos = peer.repos.lock().unwrap();
         let sync = repos.entry(key.to_owned()).or_default();
         sync.dirty = true;
@@ -1364,6 +1405,38 @@ impl Server {
         }
     }
 
+    /// The trees the laptop on `link` took over, for `tether status` on the
+    /// server.
+    pub fn writing_for(&self, link: &Arc<Link>) -> Vec<Writing> {
+        self.peers
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|peer| Arc::ptr_eq(&peer.link, link))
+            .map(|peer| peer.writing.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+
+    /// Records every tree the laptop on `link` writes now, as it took more
+    /// over while joined; from then nothing of them is sent, and what is
+    /// crossing stops at its next batch.
+    pub fn taken_over(&self, link: &Arc<Link>, writing: Vec<Writing>) -> Ack {
+        let peer = self
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|peer| Arc::ptr_eq(&peer.link, link))
+            .cloned();
+        match peer {
+            Some(peer) => {
+                *peer.writing.lock().unwrap() = writing;
+                Ack::ok()
+            }
+            None => Ack::error("the server's mirror has not asked this laptop about the mirror"),
+        }
+    }
+
     /// Each tree the mirror sends `peer`, and how far behind its copy is.
     fn report(&self, peer: &Peer) -> Ack {
         let mut ack = Ack {
@@ -1411,6 +1484,7 @@ impl Server {
             for tree in &source.repo.trees {
                 let copy = there.iter().find(|copy| copy.path == tree.path);
                 let state = match copy {
+                    _ if peer.writes_tree(&tree.path) => TreeState::TakenOver,
                     Some(copy) if matches!(copy.state, TreeState::Refused(_)) => copy.state.clone(),
                     Some(copy) if copy.oid == tree.oid && copy.branch == tree.branch => {
                         copy.state.clone()

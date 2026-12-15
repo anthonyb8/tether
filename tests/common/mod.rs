@@ -525,6 +525,9 @@ pub mod wire {
         MirrorGone {
             repo: String,
         },
+        MirrorWriting {
+            writing: Vec<Writing>,
+        },
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -660,6 +663,7 @@ pub mod wire {
         Waiting,
         Refused(String),
         Failed(String),
+        TakenOver,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -695,6 +699,13 @@ pub mod wire {
         pub mirror_bytes: Option<u64>,
         pub lengths: Vec<Length>,
         pub manifest: Option<Box<Manifest>>,
+        pub writing: Vec<Writing>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Writing {
+        pub repo: String,
+        pub tree: String,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
