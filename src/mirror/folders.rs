@@ -332,12 +332,6 @@ impl Watcher {
     }
 }
 
-/// Whether the file at `path` only ever grows, a line at a time, so only
-/// what is added to it crosses: a transcript, or keel's decisions log.
-pub fn grows(path: &str) -> bool {
-    path.ends_with(".jsonl") || path.ends_with(".tsv")
-}
-
 /// What a burst of changes in a folder comes to, by paths in it.
 #[derive(Debug, Default)]
 pub struct Plan {
@@ -374,6 +368,10 @@ pub fn plan(
         let Some(rel) = path.to_str() else {
             continue;
         };
+        // A path a laptop named is never read through a link.
+        if super::through_link(folder, path) {
+            continue;
+        }
         let meta = match fs::symlink_metadata(folder.join(path)) {
             Ok(meta) => meta,
             Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {

@@ -22,6 +22,13 @@
 //! such as a transcript, goes as the bytes added since the laptop's copy,
 //! and any other whole.
 //!
+//! Each time a laptop joins, and whenever a tree's changes may have gone
+//! unseen, its copy of each tree catches up: the laptop lists what git on
+//! the server cannot tell, its HEAD, each file it holds outside HEAD and
+//! each file in the tree's folders, and the hub sends only what differs
+//! from the server's, by the same paths as each save. Nothing of it is kept
+//! between joins, as the hub rarely outlives a laptop's absence.
+//!
 //! Settings live in `~/.config/tether/mirror.toml`, apart from
 //! `config.toml`, which an older tether would refuse for a key it does not
 //! know: `enabled` on the laptop, `roots` and `folders` on the server.
@@ -37,7 +44,9 @@ pub mod server;
 mod watch;
 
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Write};
+use std::fs;
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -45,10 +54,15 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::config;
-use crate::protocol::{Ack, Branch, Ref, Remote, Request, TreeStatus, Upstream};
+use crate::protocol::{Ack, Branch, Hash, Held, Kind, Ref, Remote, Request, TreeStatus, Upstream};
 
 /// The folder trees are mirrored from when `roots` names none.
 const DEFAULT_ROOT: &str = "~/.treehouse";
+
+/// How much of the start of a file that only grows a catch-up compares, so
+/// a transcript rewritten on the server while the laptop was away goes
+/// whole rather than added to a copy it no longer starts with.
+pub const PREFIX: u64 = 64 * 1024;
 
 /// What names a tree in a folder's template.
 const KEY: &str = "{key}";
@@ -141,6 +155,109 @@ pub fn key(tree: &str) -> String {
 /// The folder `template` names for the tree at `tree`.
 fn folder(template: &str, tree: &str) -> PathBuf {
     PathBuf::from(template.replace(KEY, &key(tree)))
+}
+
+/// Whether the file at `path` only ever grows, a line at a time, so only
+/// what is added to it crosses: a transcript, or keel's decisions log.
+pub fn grows(path: &str) -> bool {
+    path.ends_with(".jsonl") || path.ends_with(".tsv")
+}
+
+/// The files of the tree at `tree` outside its HEAD, by their paths in it:
+/// changed, removed, or untracked and not ignored. With `refresh` unset,
+/// git takes no lock on the index to refresh it, so a git command of the
+/// user's on the server never finds it held.
+fn outside(tree: &Path, refresh: bool) -> Result<Vec<String>> {
+    let mut cmd = git();
+    if !refresh {
+        cmd.arg("--no-optional-locks");
+    }
+    cmd.arg("-C").arg(tree).args([
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--no-renames",
+        "--ignore-submodules=all",
+    ]);
+    let out = cmd.output().context("could not run git")?;
+    check(&cmd, &out)?;
+    // Each entry is two status letters, a space and the path; a name the
+    // link cannot carry is left out, and a trailing `/` is a repository of
+    // its own.
+    Ok(out
+        .stdout
+        .split(|&b| b == 0)
+        .filter_map(|entry| std::str::from_utf8(entry.get(3..)?).ok())
+        .filter(|path| !path.is_empty() && !path.ends_with('/'))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The file or link at `path` as a laptop holds it, `None` when there is
+/// none, or something git does not keep, such as a folder.
+fn held(path: &Path) -> io::Result<Option<Held>> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        result => result?,
+    };
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(path)?;
+        return Ok(target.to_str().map(|target| Held {
+            hash: *blake3::hash(target.as_bytes()).as_bytes(),
+            kind: Kind::Link,
+        }));
+    }
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let mut hasher = blake3::Hasher::new();
+    io::copy(&mut fs::File::open(path)?, &mut hasher)?;
+    Ok(Some(Held {
+        hash: *hasher.finalize().as_bytes(),
+        kind: if meta.permissions().mode() & 0o100 != 0 {
+            Kind::Exec
+        } else {
+            Kind::File
+        },
+    }))
+}
+
+/// The hash of the first `len` bytes of the file at `path`, `None` when it
+/// is gone or shorter.
+fn hash_of(path: &Path, len: u64) -> io::Result<Option<Hash>> {
+    let file = match fs::File::open(path) {
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        result => result?,
+    };
+    let mut hasher = blake3::Hasher::new();
+    let read = io::copy(&mut file.take(len), &mut hasher)?;
+    Ok((read == len).then(|| *hasher.finalize().as_bytes()))
+}
+
+/// Whether a folder on the way from `root` to `rel`, a path a laptop named
+/// inside it, is a link on this machine, through which reading `rel` would
+/// leave `root`. A folder not there is no way out.
+#[cfg(target_os = "linux")]
+fn through_link(root: &Path, rel: &Path) -> bool {
+    let Some(parent) = rel.parent() else {
+        return false;
+    };
+    let mut dir = root.to_path_buf();
+    parent.components().any(|part| {
+        dir.push(part);
+        fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_symlink())
+    })
+}
+
+/// What a catch-up compares of a file in a tree's folder that is `len`
+/// bytes long: its first [`PREFIX`] bytes when it only grows, else all.
+fn compared(path: &str, len: u64) -> u64 {
+    if grows(path) { len.min(PREFIX) } else { len }
 }
 
 /// git, with nothing from the environment choosing its repository, and no
@@ -380,7 +497,7 @@ pub fn status() -> Result<()> {
                 }
                 (laptop, None) => {
                     println!("mirror to {}: {}", name(laptop), count(&ack.trees));
-                    print_trees(&ack.trees);
+                    print_trees(&ack.trees, false);
                 }
             }
         }
@@ -409,7 +526,7 @@ pub fn status() -> Result<()> {
             count(&ack.trees)
         ),
     }
-    print_trees(&ack.trees);
+    print_trees(&ack.trees, true);
     Ok(())
 }
 
@@ -424,21 +541,40 @@ fn count(trees: &[TreeStatus]) -> String {
     }
 }
 
-fn print_trees(trees: &[TreeStatus]) {
+/// Each tree, and on the laptop, which keeps the time, when it last caught
+/// up.
+fn print_trees(trees: &[TreeStatus], laptop: bool) {
+    let now = crate::state::now();
     for tree in trees {
         let short = &tree.oid[..tree.oid.len().min(10)];
         let head = match &tree.branch {
             Some(branch) => format!("on {branch} at {short}"),
             None => format!("detached at {short}"),
         };
+        let caught_up = match tree.caught_up {
+            _ if !laptop => String::new(),
+            Some(at) => format!(", caught up {}", ago(now.saturating_sub(at))),
+            None => ", not caught up yet".into(),
+        };
         let stale = if tree.stale {
             "; some files saved on the server may be missing from the laptop until a catch-up"
         } else {
             ""
         };
-        println!("  {}: {head}, {}{stale}", tree.path, tree.state);
+        println!("  {}: {head}, {}{caught_up}{stale}", tree.path, tree.state);
         for file in &tree.skipped {
             println!("    not sent, over 32 MiB compressed: {file}");
         }
+    }
+}
+
+/// How long ago `secs` seconds is, in the largest unit that fits.
+fn ago(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs} s ago"),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86400 => format!("{} h ago", secs / 3600),
+        86400..172800 => "1 day ago".into(),
+        _ => format!("{} days ago", secs / 86400),
     }
 }

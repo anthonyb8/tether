@@ -147,7 +147,7 @@ The laptop needs the same home as the server, since each tree goes to the same p
 tether mirror status   # each mirrored tree, and whether it is in step or how far behind
 ```
 
-On the server it lists each laptop and its trees; on a laptop, its own, as the server sees them, or as last updated while not connected.
+On the server it lists each laptop and its trees; on a laptop, its own, as the server sees them, or as last updated while not connected, with when each last caught up.
 
 The server's `tether hub` watches each tree's HEAD and its repository's branches with inotify, so nothing polls, and a commit, a checkout or a new tree reaches the laptop within 2 seconds.
 Each repository goes whole each time: every local branch, not only those checked out, with its upstream, the remotes' URLs, and each tree, with a git bundle of only the commits the laptop lacks.
@@ -161,7 +161,12 @@ The hub watches every folder of each tree with inotify, leaving out the folders 
 A burst of saves, as a formatter or a checkout makes, goes in one batch once the files are quiet for 200 ms, or each second while they are not; a rename goes as the old path removed and the new one saved.
 Each file goes whole and compressed on the bulk stream, keeping its executable bit, and a link as a link; one saved again unchanged is not sent again.
 A file over 32 MiB once compressed is not sent, and `tether mirror status` names it.
-Only saves made while the hub runs cross: files already changed when it starts wait for a catch-up, and so do any saved while inotify dropped events or after a `.gitignore` changed which folders count, which `tether mirror status` marks.
+Each time a laptop joins, after it sleeps, loses the link or the hub restarts, its copy of each tree catches up, so only what changed while it was away crosses, at a cost that grows with the changes rather than with the trees.
+The laptop lists, for each tree, its HEAD, each file it holds outside HEAD with its BLAKE3 hash, and each file in the tree's folders with its length, read from its own disk; the hub compares that with `git status` on the server, and sends only what differs, the way a save goes.
+Files already changed on the server when the hub starts go with it, and so does a file the laptop holds outside HEAD that the server no longer has or ignores, which is removed there.
+A transcript the laptop holds goes from the length its copy has, unless the copy's first 64 KiB are not the server's, as after the session was rewritten, when it goes whole.
+A tree whose saves may have gone unseen, as when inotify dropped events, a batch failed, or a `.gitignore` changed which folders count, is marked in `tether mirror status` and caught up at once, without waiting for the laptop to join again.
+The laptop keeps only when each tree last caught up, in `~/.local/state/tether/mirror/caught-up.json`, which `tether mirror status` there shows.
 The laptop writes each file beside its place and moves it in whole, only inside a tree tether made there.
 Each tree's folders follow too, so its Claude transcripts are there for `claude --resume` and its keel run for `keel status` on the laptop, at the same paths.
 A transcript, or any `.jsonl` or `.tsv` file, only grows, so each reply sends only the whole lines added since the laptop's copy, never a line still being written.
@@ -173,7 +178,7 @@ The laptop writes only into a folder its own `folders` name for a tree tether ma
 A server with its own `folders` needs the same `folders` in the laptop's `mirror.toml`, or the laptop refuses them.
 A removal never makes a folder there, and a folder its removals leave empty, as a run's is once it moves to the archive, goes too.
 At most two large mirror messages, batches of files and pieces of a bundle, are on their way to a laptop at once, so a first copy of many trees holds little of the server's memory.
-A tree removed on the server is removed on the laptop too.
+A tree removed on the server is removed on the laptop too, and so is a repository whose trees under the roots are all gone, with tether's copy of it, when the laptop next joins.
 A folder at a tree's path that tether did not make, any folder whose `.git` does not point into tether's repositories, is left untouched, and `tether mirror status` names it.
 With `enabled` unset, nothing is sent to the laptop.
 The server's side runs only on Linux.

@@ -15,19 +15,24 @@
 //! copy of one carries what was written in it in the last week, and each
 //! change after that what it touched, a growing file from the length the
 //! laptop's copy has.
+//!
+//! Before any of a tree's files, and again whenever they may have gone
+//! unseen, the laptop's copy of the tree catches up: the laptop lists what
+//! it holds outside HEAD and in the tree's folders, and only what differs
+//! from the server's goes, by the same batches as a save.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::thread;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 
-use super::files::{self, Held, Loaded, Watcher};
+use super::files::{self, Loaded, Watcher};
 use super::folders::{self, Found};
 use super::{git_in, run, run_with};
 use crate::bench::Charge;
@@ -35,7 +40,8 @@ use crate::config;
 use crate::hub::answer;
 use crate::link::{Failed, Link};
 use crate::protocol::{
-    Ack, Blob, Change, Hash, Have, Length, Repo, Request, TreeState, TreeStatus,
+    Ack, Blob, Change, Hash, Have, Held, Holding, Kept, Kind, Length, Repo, Request, TreeState,
+    TreeStatus,
 };
 
 /// The most of a bundle one request carries: far under the link's
@@ -54,6 +60,9 @@ const LARGE: u64 = 1024 * 1024;
 /// given without limit, so this is what keeps a first copy of many trees
 /// to a few tens of MiB in the hub's memory rather than GiB.
 const IN_FLIGHT: usize = 2;
+/// How long a laptop that joins waits for the hub's first look at the
+/// roots before it is told which of its copies the server no longer has.
+const WALK: Duration = Duration::from_secs(60);
 
 /// A repository on the server as last read.
 #[derive(Debug, PartialEq, Eq)]
@@ -105,6 +114,8 @@ pub struct Server {
     folders: OnceLock<Arc<folders::Watcher>>,
     /// Signalled with each batch of files a laptop takes, for a probe.
     taken: (Mutex<()>, Condvar),
+    /// What the first look at the roots found, once it is done.
+    walked: (Mutex<Option<Walk>>, Condvar),
 }
 
 /// A connected laptop the hub asked about the mirror.
@@ -155,7 +166,8 @@ struct Folder {
     /// The tree it is the folder of.
     tree: String,
     /// Paths in it written, removed or renamed since the last batch was
-    /// read; it starts with the folder itself, for the laptop's first copy.
+    /// read; the tree's catch-up adds the folder itself, for the laptop's
+    /// first copy.
     pending: BTreeSet<PathBuf>,
     /// Those of them made or renamed in.
     fresh: BTreeSet<PathBuf>,
@@ -173,12 +185,14 @@ struct Folder {
 }
 
 impl Folder {
+    /// A folder whose first copy waits for its tree's catch-up, which says
+    /// what the laptop holds of it.
     fn new(tree: &str) -> Folder {
         Folder {
             tree: tree.to_owned(),
-            pending: BTreeSet::from([PathBuf::new()]),
+            pending: BTreeSet::new(),
             fresh: BTreeSet::new(),
-            first: true,
+            first: false,
             sent: BTreeMap::new(),
             skipped: BTreeSet::new(),
             stale: false,
@@ -209,6 +223,9 @@ struct Files {
     stale: bool,
     /// Whether a batch is being read or is crossing now.
     busy: bool,
+    /// Whether the laptop's copy caught up since it joined, or since the
+    /// tree went stale; until then its next round is a catch-up.
+    caught_up: bool,
 }
 
 /// Where one repository stands with one laptop.
@@ -240,6 +257,7 @@ impl Server {
             templates,
             folders: OnceLock::new(),
             taken: Default::default(),
+            walked: Default::default(),
         })
     }
 
@@ -277,6 +295,7 @@ impl Server {
             (None, Some(haves)) => (None, haves),
         };
         let on = off.is_none();
+        let held: Vec<String> = haves.iter().map(|have| have.source.clone()).collect();
         let peer = Arc::new(Peer {
             name,
             link,
@@ -323,6 +342,74 @@ impl Server {
         for source in sources {
             self.kick(&peer, &source);
         }
+        self.drop_gone(&peer, held);
+    }
+
+    /// Tells `peer` of each repository among `held`, those it holds a copy
+    /// of, that the server no longer has a tree of under its roots, once
+    /// the roots have been read, so it removes the copy and its trees.
+    fn drop_gone(&self, peer: &Peer, held: Vec<String>) {
+        let walked = self.walked.0.lock().unwrap();
+        let (walked, _) = self
+            .walked
+            .1
+            .wait_timeout_while(walked, WALK, |walked| walked.is_none())
+            .unwrap();
+        let Some(walk) = walked.clone() else {
+            return;
+        };
+        drop(walked);
+        // A repository not found may be one under a root that was not
+        // there, or behind a tree that could not be followed to it.
+        if !walk.whole {
+            eprintln!(
+                "tether hub: not every mirror root could be read whole, so {} keeps every copy it holds",
+                peer.name
+            );
+            return;
+        }
+        for source in held {
+            if self.source(&source).is_some() {
+                continue;
+            }
+            // Its tree is still under the roots, which says it is not gone,
+            // though it could not be read.
+            if walk.found.contains(&source) {
+                let why = if walk.unread.contains(&source) {
+                    "could not be read here"
+                } else {
+                    "still has a tree under the roots"
+                };
+                eprintln!(
+                    "tether hub: {} keeps its copy of {source}, which {why}",
+                    peer.name
+                );
+                continue;
+            }
+            match ask(
+                &peer.link,
+                Request::MirrorGone {
+                    repo: source.clone(),
+                },
+            ) {
+                Ok(_) => drop(peer.repos.lock().unwrap().remove(&source)),
+                Err(Sent::Closed) => {
+                    self.left(&peer.link);
+                    return;
+                }
+                Err(Sent::Failed(reason)) => eprintln!(
+                    "tether hub: {} kept its copy of {source}, which the server no longer has: {reason}",
+                    peer.name
+                ),
+            }
+        }
+    }
+
+    /// Records what a look at the roots found, once each repository it
+    /// found has been read, or failed to be.
+    pub fn walked(&self, walk: Walk) {
+        *self.walked.0.lock().unwrap() = Some(walk);
+        self.walked.1.notify_all();
     }
 
     /// Forgets a laptop that left.
@@ -401,8 +488,9 @@ impl Server {
     }
 
     /// Marks `tree`'s files as perhaps missing on every laptop, as when its
-    /// watches were made afresh, until a catch-up.
-    pub fn stale(&self, tree: &Path) {
+    /// watches were made afresh, and catches each laptop's copy up once
+    /// what is crossing now has.
+    pub fn stale(self: &Arc<Self>, tree: &Path) {
         let Some(key) = tree.to_str() else {
             return;
         };
@@ -413,7 +501,19 @@ impl Server {
                 .entry(key.to_owned())
                 .or_default()
                 .stale = true;
+            self.catch_up_later(&peer, key);
         }
+    }
+
+    /// Catches `peer`'s copy of `tree` up once what is crossing now has.
+    fn catch_up_later(self: &Arc<Self>, peer: &Arc<Peer>, tree: &str) {
+        peer.files
+            .lock()
+            .unwrap()
+            .entry(tree.to_owned())
+            .or_default()
+            .caught_up = false;
+        self.kick_files(peer, tree);
     }
 
     /// The repository whose tree `tree` is, when `peer` has its copy of the
@@ -434,18 +534,17 @@ impl Server {
             .then_some(source)
     }
 
-    /// Sends `tree`'s pending files to `peer` on a thread of its own,
-    /// unless a batch of them is crossing already, or its copy of the tree
-    /// is not in place yet, in which case they wait for it.
+    /// Catches `peer`'s copy of `tree` up, or sends its pending files, on a
+    /// thread of its own, unless a batch of them is crossing already, or
+    /// its copy of the tree is not in place yet, in which case they wait
+    /// for it.
     fn kick_files(self: &Arc<Self>, peer: &Arc<Peer>, tree: &str) {
         if self.placed(peer, tree).is_none() {
             return;
         }
         let mut files = peer.files.lock().unwrap();
-        let Some(state) = files.get_mut(tree) else {
-            return;
-        };
-        if state.busy || state.pending.is_empty() {
+        let state = files.entry(tree.to_owned()).or_default();
+        if state.busy || (state.caught_up && state.pending.is_empty()) {
             return;
         }
         state.busy = true;
@@ -457,12 +556,17 @@ impl Server {
         let _charge = Charge::start();
         loop {
             let source = self.placed(peer, tree);
-            let (source, touched) = {
+            let (source, touched, catching_up) = {
                 let mut files = peer.files.lock().unwrap();
                 let state = files.entry(tree.to_owned()).or_default();
                 match source {
+                    // It covers every file saved before it, so the saves
+                    // waiting go with it.
+                    Some(source) if !state.caught_up => {
+                        (source, std::mem::take(&mut state.pending), true)
+                    }
                     Some(source) if !state.pending.is_empty() => {
-                        (source, std::mem::take(&mut state.pending))
+                        (source, std::mem::take(&mut state.pending), false)
                     }
                     _ => {
                         state.busy = false;
@@ -470,6 +574,43 @@ impl Server {
                     }
                 }
             };
+            if catching_up {
+                let caught_up = self.catch_up(peer, &source, tree);
+                let mut files = peer.files.lock().unwrap();
+                let state = files.entry(tree.to_owned()).or_default();
+                match caught_up {
+                    Ok(true) => {
+                        state.caught_up = true;
+                        state.stale = false;
+                        continue;
+                    }
+                    // The copy's HEAD is not the server's yet: the update on
+                    // its way kicks this again once it applies.
+                    Ok(false) => {
+                        state.pending.extend(touched);
+                        state.busy = false;
+                        return;
+                    }
+                    // The next save or update kicks this again, so a laptop
+                    // that keeps failing is not asked again and again at once.
+                    Err(Sent::Failed(reason)) => {
+                        eprintln!(
+                            "tether hub: catching {} up on {tree} failed: {reason}",
+                            peer.name
+                        );
+                        state.stale = true;
+                        state.pending.extend(touched);
+                        state.busy = false;
+                        return;
+                    }
+                    Err(Sent::Closed) => {
+                        state.busy = false;
+                        drop(files);
+                        self.left(&peer.link);
+                        return;
+                    }
+                }
+            }
             let sent = |under: &str| self.sent_under(peer, tree, under);
             let result = files::plan(Path::new(tree), &touched, &sent)
                 .map_err(Sent::from)
@@ -488,12 +629,92 @@ impl Server {
                         "tether hub: the mirror of {tree}'s files to {} failed: {reason}",
                         peer.name
                     );
+                    // Caught up in the next round.
                     if let Some(state) = peer.files.lock().unwrap().get_mut(tree) {
                         state.stale = true;
+                        state.caught_up = false;
                     }
                 }
             }
         }
+    }
+
+    /// Catches `peer`'s copy of `tree` up with the server's: asks what it
+    /// holds, starts its folders' first copies from that, and sends each of
+    /// its files that differs. False when the copy's HEAD is not the
+    /// server's yet.
+    fn catch_up(
+        self: &Arc<Self>,
+        peer: &Arc<Peer>,
+        source: &Source,
+        tree: &str,
+    ) -> Result<bool, Sent> {
+        let slot = peer.slots.take();
+        let asked = ask(
+            &peer.link,
+            Request::MirrorManifest {
+                repo: source.repo.source.clone(),
+                tree: tree.to_owned(),
+            },
+        );
+        drop(slot);
+        let manifest = match asked {
+            Ok(Ack {
+                manifest: Some(manifest),
+                ..
+            }) => manifest,
+            Err(Sent::Closed) => return Err(Sent::Closed),
+            failed => {
+                // Its folders go as a first copy knowing nothing of what it
+                // holds, rather than not at all.
+                self.first_copies(peer, tree, None);
+                return Err(match failed {
+                    Err(err) => err,
+                    Ok(_) => Sent::Failed("the laptop did not say what it holds".into()),
+                });
+            }
+        };
+        self.first_copies(peer, tree, Some(&manifest.folders));
+        // Only paths inside the tree, never through a link, so the hub
+        // never reads outside it on the laptop's word.
+        let holds: BTreeMap<String, Option<Held>> = manifest
+            .files
+            .into_iter()
+            .filter(|file| {
+                plain(&file.path) && !super::through_link(Path::new(tree), Path::new(&file.path))
+            })
+            .map(|file| (file.path, file.held))
+            .collect();
+        let Some(plan) = files::catch_up(Path::new(tree), &manifest.head, &holds)? else {
+            return Ok(false);
+        };
+        // What the copy holds now, so a file saved again as it is there is
+        // not sent again.
+        if let Some(state) = peer.files.lock().unwrap().get_mut(tree) {
+            state.sent = holds
+                .into_iter()
+                .filter_map(|(path, held)| Some((path, held?)))
+                .collect();
+        }
+        self.send_files(peer, source, tree, plan)?;
+        // Only the time the laptop shows, so its files are caught up all
+        // the same when it is not recorded.
+        let recorded = ask(
+            &peer.link,
+            Request::MirrorCaughtUp {
+                repo: source.repo.source.clone(),
+                tree: tree.to_owned(),
+            },
+        );
+        match recorded {
+            Ok(_) => {}
+            Err(Sent::Closed) => return Err(Sent::Closed),
+            Err(Sent::Failed(reason)) => eprintln!(
+                "tether hub: {} did not record when {tree} caught up: {reason}",
+                peer.name
+            ),
+        }
+        Ok(true)
     }
 
     /// The files `peer` was sent at `under` in `tree`, or below it.
@@ -637,14 +858,43 @@ impl Server {
         }
     }
 
-    /// Reads `folder`, a folder of `tree`, whole again for every laptop, as
-    /// a first copy, as when its changes may have gone unseen; marked
-    /// stale until that is done.
+    /// Marks `folder`, a folder of `tree`, as perhaps missing files on
+    /// every laptop, as when its changes may have gone unseen, and catches
+    /// each laptop's copy of the tree up, which reads it whole again.
     pub fn relist(self: &Arc<Self>, tree: &str, folder: &Path) {
         let Some(key) = folder.to_str() else {
             return;
         };
         for peer in self.on() {
+            peer.folders
+                .lock()
+                .unwrap()
+                .entry(key.to_owned())
+                .or_insert_with(|| Folder::new(tree))
+                .stale = true;
+            self.catch_up_later(&peer, tree);
+        }
+    }
+
+    /// Starts `peer`'s first copy of each of `tree`'s folders, from
+    /// `holding`, what the laptop said it holds in them: each file it holds
+    /// as the server does is left out, a growing one is sent from the
+    /// length it has, and each the server has not is removed. With `None`,
+    /// as when the laptop could not say, each file it is not known to hold
+    /// goes, and a growing one is asked about.
+    fn first_copies(self: &Arc<Self>, peer: &Arc<Peer>, tree: &str, holding: Option<&[Holding]>) {
+        for template in &self.templates {
+            let folder = super::folder(template, tree);
+            let Some(key) = folder.to_str() else {
+                continue;
+            };
+            let seed = holding.map(|holding| {
+                let kept = holding
+                    .iter()
+                    .find(|held| held.folder == key)
+                    .map_or(&[][..], |held| held.files.as_slice());
+                seed(&folder, kept)
+            });
             {
                 let mut folders = peer.folders.lock().unwrap();
                 let state = folders
@@ -652,25 +902,12 @@ impl Server {
                     .or_insert_with(|| Folder::new(tree));
                 state.pending.insert(PathBuf::new());
                 state.first = true;
-                state.stale = true;
+                if let Some(seed) = seed {
+                    state.sent = seed.sent;
+                    state.fresh.extend(seed.fresh);
+                    state.pending.extend(seed.touched);
+                }
             }
-            self.kick_folder(&peer, key);
-        }
-    }
-
-    /// Starts `peer`'s first copy of each of `tree`'s folders, unless it
-    /// has begun.
-    fn kick_folders(self: &Arc<Self>, peer: &Arc<Peer>, tree: &str) {
-        for template in &self.templates {
-            let folder = super::folder(template, tree);
-            let Some(key) = folder.to_str() else {
-                continue;
-            };
-            peer.folders
-                .lock()
-                .unwrap()
-                .entry(key.to_owned())
-                .or_insert_with(|| Folder::new(tree));
             self.kick_folder(peer, key);
         }
     }
@@ -743,6 +980,12 @@ impl Server {
                     if let Some(state) = peer.folders.lock().unwrap().get_mut(folder) {
                         state.stale = true;
                     }
+                    // A first copy that failed waits for the tree's next
+                    // catch-up, so a laptop that keeps failing is not sent
+                    // it again and again.
+                    if !first {
+                        self.catch_up_later(peer, &tree);
+                    }
                 }
             }
         }
@@ -797,7 +1040,7 @@ impl Server {
             if found.size > LARGE && !batch.changes.is_empty() {
                 self.send_folder_batch(peer, to, std::mem::take(&mut batch))?;
             }
-            if folders::grows(&found.path) {
+            if super::grows(&found.path) {
                 self.send_growth(peer, to, &found, &mut batch)?;
                 continue;
             }
@@ -1055,11 +1298,11 @@ impl Server {
                     sync.sent = Some(Arc::clone(&source));
                     sync.trees = trees;
                     drop(repos);
-                    // Files saved before a tree was in place there go now,
-                    // and its folders' first copies.
+                    // A tree just put in place there catches up now, which
+                    // starts its folders' first copies, and the files saved
+                    // before it was go with it.
                     for tree in &source.repo.trees {
                         self.kick_files(peer, &tree.path);
-                        self.kick_folders(peer, &tree.path);
                     }
                     continue;
                 }
@@ -1190,6 +1433,73 @@ impl Server {
         }
         ack
     }
+}
+
+/// What a look at the roots found.
+#[derive(Clone)]
+pub struct Walk {
+    /// The git directory of every repository with a tree under the roots.
+    pub found: BTreeSet<String>,
+    /// Those of them that could not be read.
+    pub unread: BTreeSet<String>,
+    /// Whether every root was there and read whole, with each tree's
+    /// repository found, so a repository not found is one the server no
+    /// longer has.
+    pub whole: bool,
+}
+
+/// What a laptop holds of a folder, from what it said, for its first copy.
+#[derive(Default)]
+struct Seed {
+    /// Each file it holds as the server does, a growing one at the length
+    /// it has, since its start is the server's.
+    sent: BTreeMap<String, Holds>,
+    /// Each growing file whose start is not the server's, so it goes whole.
+    fresh: BTreeSet<PathBuf>,
+    /// Each file it holds but a whole one it holds as the server does, so
+    /// one the server has not is removed, and one older than a first copy
+    /// reaches is compared too.
+    touched: BTreeSet<PathBuf>,
+}
+
+/// What the laptop holds of `folder` by `kept`, each file it said it holds.
+fn seed(folder: &Path, kept: &[Kept]) -> Seed {
+    let mut seed = Seed::default();
+    for file in kept
+        .iter()
+        .filter(|file| plain(&file.path) && !super::through_link(folder, Path::new(&file.path)))
+    {
+        let full = folder.join(&file.path);
+        if super::grows(&file.path) {
+            // Never through a link, which would compare what is outside
+            // the folder.
+            let file_here = fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_file());
+            let start =
+                file_here.then(|| super::hash_of(&full, super::compared(&file.path, file.len)));
+            if start.and_then(Result::ok).flatten() == Some(file.hash) {
+                seed.sent.insert(file.path.clone(), Holds::Len(file.len));
+            } else {
+                seed.fresh.insert(PathBuf::from(&file.path));
+            }
+        } else if let Ok(Some(held)) = super::held(&full)
+            && held.kind != Kind::Link
+            && held.hash == file.hash
+        {
+            seed.sent.insert(file.path.clone(), Holds::Whole(held));
+            continue;
+        }
+        seed.touched.insert(PathBuf::from(&file.path));
+    }
+    seed
+}
+
+/// Whether `path`, as a laptop named it, is a plain path below a tree or a
+/// folder, with no `..` that could lead out.
+fn plain(path: &str) -> bool {
+    !path.is_empty()
+        && Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
 }
 
 fn roots(roots: &[PathBuf]) -> String {

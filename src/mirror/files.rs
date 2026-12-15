@@ -3,9 +3,10 @@
 //! the files a burst of saves touched, read and compressed to send.
 //!
 //! Only live changes are seen: a file already saved when its folder is
-//! first watched waits for a catch-up. When inotify drops events, or a
-//! `.gitignore` changes which folders count, the tree is watched afresh and
-//! marked stale until then.
+//! first watched goes with a laptop's catch-up ([`catch_up`]). When inotify
+//! drops events, or a `.gitignore` changes which folders count, the tree is
+//! watched afresh and marked stale until its next one, which follows at
+//! once.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -21,10 +22,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use super::server::Server;
-use super::{check, git};
+use super::{check, git, run};
 use crate::bench::Charge;
 use crate::inotify::{Event, Inotify};
-use crate::protocol::{Blob, Change, Hash};
+use crate::protocol::{Blob, Change, Hash, Held, Kind};
 
 /// How long the files stay quiet before a burst of saves is sent, so an
 /// editor's write-then-rename, or a formatter's pass over a folder, goes as
@@ -335,23 +336,90 @@ pub fn plan(
     Ok(plan)
 }
 
+/// What the laptop's copy of `tree` lacks, given `holds`, each file it holds
+/// outside its HEAD, `head`: each file outside the server's HEAD the copy
+/// does not hold as it is, each the copy holds otherwise that the server
+/// holds as HEAD has it, and each the copy holds that the server has not,
+/// or ignores, removed. `None` when the copy's HEAD is not the server's, as
+/// the files outside each would count from different commits.
+pub fn catch_up(
+    tree: &Path,
+    head: &str,
+    holds: &BTreeMap<String, Option<Held>>,
+) -> Result<Option<Plan>> {
+    let mut cmd = git();
+    cmd.arg("-C")
+        .arg(tree)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"]);
+    if run(&mut cmd)?.trim_end() != head {
+        return Ok(None);
+    }
+    let outside: BTreeSet<String> = super::outside(tree, false)?.into_iter().collect();
+    let others: Vec<&str> = holds
+        .keys()
+        .map(String::as_str)
+        .filter(|path| !outside.contains(*path))
+        .collect();
+    // Of the files the copy changed, those the server holds as HEAD has
+    // them; the rest it ignores or has not.
+    let tracked = tracked(tree, &others)?;
+    let paths: BTreeSet<&str> = outside
+        .iter()
+        .chain(holds.keys())
+        .map(String::as_str)
+        .collect();
+    let mut plan = Plan::default();
+    for path in paths {
+        let full = tree.join(path);
+        let here = match fs::symlink_metadata(&full) {
+            // A submodule's folder, which is not this tree's to send.
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(meta) if outside.contains(path) || tracked.contains(path) => Some(meta.len()),
+            Ok(_) => None,
+            Err(err) if gone(&err) => None,
+            Err(_) => continue,
+        };
+        match (here, holds.get(path)) {
+            (Some(size), Some(Some(theirs))) => {
+                if super::held(&full).ok().flatten() != Some(*theirs) {
+                    plan.saved.push((path.to_owned(), size));
+                }
+            }
+            (Some(size), _) => plan.saved.push((path.to_owned(), size)),
+            // Removed on both.
+            (None, Some(None)) => {}
+            (None, _) => plan.removed.push(path.to_owned()),
+        }
+    }
+    plan.saved.sort_by_key(|(_, size)| *size);
+    Ok(Some(plan))
+}
+
+/// Those of `paths` that git tracks in `tree`.
+fn tracked(tree: &Path, paths: &[&str]) -> Result<BTreeSet<String>> {
+    let mut tracked = BTreeSet::new();
+    for chunk in paths.chunks(PATHSPECS) {
+        let mut cmd = git();
+        cmd.arg("--literal-pathspecs")
+            .arg("-C")
+            .arg(tree)
+            .args(["ls-files", "-z", "--cached", "--"])
+            .args(chunk);
+        let out = cmd.output().context("could not run git")?;
+        check(&cmd, &out)?;
+        tracked.extend(
+            out.stdout
+                .split(|&b| b == 0)
+                .filter_map(|entry| std::str::from_utf8(entry).ok())
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    Ok(tracked)
+}
+
 fn gone(err: &io::Error) -> bool {
     matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
-}
-
-/// A file as the laptop is sent it: by its hash, so one sent already is not
-/// sent again, and its kind, so a mode changed alone is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Held {
-    pub hash: Hash,
-    pub kind: Kind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    File,
-    Exec,
-    Link,
 }
 
 /// A file in a tree, read to send.

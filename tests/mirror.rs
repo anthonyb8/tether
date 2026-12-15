@@ -20,8 +20,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::wire::{
-    self, Ack, Change, Have, Length, Message, Ref, Remote, Repo, Request, Tree, TreeState,
-    TreeStatus, Upstream,
+    self, Ack, Change, Have, Held, Holding, Kept, Kind, Length, Manifest, Message, Outside, Ref,
+    Remote, Repo, Request, Tree, TreeState, TreeStatus, Upstream,
 };
 use common::{Sandbox, copy_on_server, stdout};
 
@@ -131,6 +131,31 @@ fn source(src: &Path) -> String {
         .into()
 }
 
+/// The commit the tree at `tree` has checked out.
+fn git_head(tree: &Path) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(tree)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+}
+
+/// A laptop's answer to a catch-up: its copy at `head`, holding `files`
+/// outside it, and nothing in the tree's folders.
+fn manifest(head: String, files: Vec<Outside>) -> Ack {
+    Ack {
+        manifest: Some(Box::new(Manifest {
+            head,
+            files,
+            folders: Vec::new(),
+        })),
+        ..Ack::default()
+    }
+}
+
 /// One update as the laptop received it.
 struct Update {
     id: u64,
@@ -146,6 +171,10 @@ struct Laptop {
     from_relay: Receiver<(u64, Request)>,
     /// Trees this laptop says it left alone, as a folder it did not make.
     refused: Vec<PathBuf>,
+    /// Whether it answers each catch-up itself, as a copy holding nothing
+    /// outside HEAD, at the server's HEAD, and nothing in any folder, so a
+    /// test sees only the requests that follow.
+    catches_up: bool,
     /// The bytes it has read from the link so far.
     read: Arc<AtomicU64>,
 }
@@ -209,14 +238,31 @@ impl Laptop {
             to_relay,
             from_relay,
             refused: Vec::new(),
+            catches_up: true,
             read,
         }
     }
 
-    fn next(&self, within: Duration) -> (u64, Request) {
-        self.from_relay
-            .recv_timeout(within)
-            .expect("no request reached the laptop")
+    fn next(&mut self, within: Duration) -> (u64, Request) {
+        self.recv(within).expect("no request reached the laptop")
+    }
+
+    /// The next request within `within`, past those of a catch-up it
+    /// answers itself.
+    fn recv(&mut self, within: Duration) -> Option<(u64, Request)> {
+        let deadline = Instant::now() + within;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (id, request) = self.from_relay.recv_timeout(left).ok()?;
+            match request {
+                Request::MirrorManifest { tree, .. } if self.catches_up => {
+                    let head = git_head(Path::new(&tree));
+                    self.ack(id, manifest(head, Vec::new()));
+                }
+                Request::MirrorCaughtUp { .. } if self.catches_up => self.ack(id, Ack::default()),
+                request => return Some((id, request)),
+            }
+        }
     }
 
     fn ack(&mut self, id: u64, ack: Ack) {
@@ -301,6 +347,7 @@ impl Laptop {
                 },
                 stale: false,
                 skipped: Vec::new(),
+                caught_up: None,
             })
             .collect();
         self.ack(
@@ -310,6 +357,23 @@ impl Laptop {
                 ..Ack::default()
             },
         );
+    }
+
+    /// Answers the catch-up that follows a tree put in place, which finds
+    /// nothing to send, so what the test does next is not held up behind it.
+    fn caught_up(&mut self) {
+        loop {
+            match self.from_relay.recv_timeout(Duration::from_secs(5)) {
+                Ok((id, Request::MirrorManifest { tree, .. })) => {
+                    self.ack(id, manifest(git_head(Path::new(&tree)), Vec::new()));
+                }
+                Ok((id, Request::MirrorCaughtUp { .. })) => {
+                    self.ack(id, Ack::default());
+                    return;
+                }
+                other => panic!("expected a catch-up, got {other:?}"),
+            }
+        }
     }
 
     /// Receives and answers the next update.
@@ -514,13 +578,12 @@ fn a_laptop_with_the_mirror_off_is_sent_nothing() {
     let (sandbox, _, one, _) = server_with_a_tree("mirror-off");
 
     let mut laptop = Laptop::start(&sandbox);
+    // Not even a catch-up, so none is answered out of sight.
+    laptop.catches_up = false;
     laptop.hello(&sandbox, None);
     commit(&sandbox, &one, "two");
     assert!(
-        laptop
-            .from_relay
-            .recv_timeout(Duration::from_secs(1))
-            .is_err(),
+        laptop.hears_nothing(Duration::from_secs(1)),
         "the hub sent a laptop with the mirror off something"
     );
     let status = stdout(&sandbox.run(&["mirror", "status"]));
@@ -560,10 +623,7 @@ fn a_repository_has_one_update_crossing_at_a_time_and_the_next_carries_the_lates
     commit(&sandbox, &one, "three");
     let latest = head(&sandbox, &one);
     assert!(
-        laptop
-            .from_relay
-            .recv_timeout(Duration::from_secs(1))
-            .is_err(),
+        laptop.hears_nothing(Duration::from_secs(1)),
         "the hub sent a second update of the repository before the first was answered"
     );
     laptop.answer(&sandbox, &copy, &crossing);
@@ -663,8 +723,8 @@ impl Laptop {
     }
 
     /// Whether nothing reaches the laptop for a while.
-    fn hears_nothing(&self, within: Duration) -> bool {
-        self.from_relay.recv_timeout(within).is_err()
+    fn hears_nothing(&mut self, within: Duration) -> bool {
+        self.recv(within).is_none()
     }
 }
 
@@ -682,6 +742,7 @@ fn server_with_a_mirrored_tree(test: &str) -> (Sandbox, PathBuf, Laptop) {
     let mut laptop = Laptop::start(&sandbox);
     laptop.hello(&sandbox, Some(Vec::new()));
     laptop.update(&sandbox, &copy, Duration::from_secs(5));
+    laptop.caught_up();
     (sandbox, one, laptop)
 }
 
@@ -796,7 +857,7 @@ fn a_burst_of_saves_goes_in_a_batch_or_two_with_each_files_last_bytes() {
 }
 
 #[test]
-fn a_file_too_large_or_a_gitignore_change_is_named_in_mirror_status() {
+fn a_file_too_large_is_named_in_mirror_status_and_a_gitignore_change_catches_the_tree_up() {
     let (sandbox, one, mut laptop) = server_with_a_mirrored_tree("mirror-large");
     // Random, so it cannot compress under the cap.
     let mut noise = Vec::new();
@@ -818,12 +879,21 @@ fn a_file_too_large_or_a_gitignore_change_is_named_in_mirror_status() {
         thread::sleep(Duration::from_millis(200));
         status = stdout(&sandbox.run(&["mirror", "status"]));
     }
-    assert!(laptop.hears_nothing(Duration::from_millis(500)));
+    // Saved where git ignores it, so not sent.
+    fs::create_dir_all(one.join("node_modules/pkg")).unwrap();
+    fs::write(one.join("node_modules/pkg/index.js"), "x\n").unwrap();
+    assert!(laptop.hears_nothing(Duration::from_secs(1)));
     assert!(!status.contains("may be missing"), "{status}");
 
-    // A folder git ignored until now may hold files the laptop lacks.
+    // A folder git ignored until now may hold files the laptop lacks, so
+    // the tree is marked and caught up at once, with only what it lacks.
+    laptop.catches_up = false;
     fs::write(one.join(".gitignore"), "").unwrap();
-    laptop.file(&one, ".gitignore", Duration::from_secs(2));
+    let (id, request) = laptop.next(Duration::from_secs(2));
+    assert!(
+        matches!(request, Request::MirrorManifest { .. }),
+        "{request:?}"
+    );
     let status = stdout(&sandbox.run(&["mirror", "status"]));
     assert!(
         status.contains(
@@ -831,6 +901,45 @@ fn a_file_too_large_or_a_gitignore_change_is_named_in_mirror_status() {
         ),
         "{status}"
     );
+    let small = Outside {
+        path: "small".into(),
+        held: Some(Held {
+            hash: *blake3::hash(b"small\n").as_bytes(),
+            kind: Kind::File,
+        }),
+    };
+    laptop.ack(id, manifest(head(&sandbox, &one), vec![small]));
+    let mut sent = Vec::new();
+    loop {
+        match laptop.next(Duration::from_secs(120)) {
+            (id, Request::MirrorFiles { changes, .. }) => {
+                sent.extend(changes.iter().map(|change| changed(change).to_owned()));
+                laptop.ack(id, Ack::default());
+            }
+            (id, Request::MirrorCaughtUp { .. }) => {
+                laptop.ack(id, Ack::default());
+                break;
+            }
+            (_, other) => panic!("expected the catch-up's files, got {other:?}"),
+        }
+    }
+    sent.sort();
+    assert_eq!(sent, [".gitignore", "node_modules/pkg/index.js"]);
+    wait_for_mirror_status(&sandbox, &|status| !status.contains("may be missing"));
+}
+
+/// Waits for `tether mirror status` on the server to say what `wanted`
+/// looks for, as the hub marks a tree a moment after the laptop answers.
+fn wait_for_mirror_status(sandbox: &Sandbox, wanted: &dyn Fn(&str) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = stdout(&sandbox.run(&["mirror", "status"]));
+        if wanted(&status) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{status}");
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
@@ -847,6 +956,7 @@ fn text_copied_on_the_server_overtakes_a_large_file_crossing_to_the_laptop() {
     let mut laptop = Laptop::start_reading(&sandbox, Some(4 * 1024));
     laptop.hello(&sandbox, Some(Vec::new()));
     laptop.update(&sandbox, &copy, Duration::from_secs(30));
+    laptop.caught_up();
 
     let mut noise = Vec::new();
     fs::File::open("/dev/urandom")
@@ -891,7 +1001,7 @@ fn bench_times_a_save_until_a_laptop_with_the_mirror_on_takes_it() {
     // usage asked, whose files cross then.
     let mut agent = None;
     while !bench.is_finished() {
-        let Ok((id, request)) = laptop.from_relay.recv_timeout(Duration::from_millis(100)) else {
+        let Some((id, request)) = laptop.recv(Duration::from_millis(100)) else {
             continue;
         };
         let ack = match request {
@@ -932,6 +1042,7 @@ fn bench_times_a_save_until_a_laptop_with_the_mirror_on_takes_it() {
                         state: TreeState::InStep,
                         stale: false,
                         skipped: Vec::new(),
+                        caught_up: None,
                     })
                     .collect(),
                 ..Ack::default()
@@ -991,7 +1102,7 @@ fn a_file_saved_before_the_laptop_has_its_tree_in_place_goes_once_it_is() {
 }
 
 #[test]
-fn a_batch_the_laptop_could_not_write_marks_its_tree_in_mirror_status() {
+fn a_batch_the_laptop_could_not_write_marks_its_tree_until_the_catch_up_that_follows() {
     let (sandbox, one, mut laptop) = server_with_a_mirrored_tree("mirror-files-failed");
     fs::write(one.join("notes"), "notes\n").unwrap();
     match laptop.next(Duration::from_secs(2)) {
@@ -1004,13 +1115,14 @@ fn a_batch_the_laptop_could_not_write_marks_its_tree_in_mirror_status() {
         ),
         (_, other) => panic!("expected a batch of files, got {other:?}"),
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut status = String::new();
-    while !status.contains("may be missing from the laptop") {
-        assert!(Instant::now() < deadline, "{status}");
-        thread::sleep(Duration::from_millis(100));
-        status = stdout(&sandbox.run(&["mirror", "status"]));
-    }
+    wait_for_mirror_status(&sandbox, &|status| {
+        status.contains("may be missing from the laptop")
+    });
+    // Caught up at once, without waiting for the laptop to join again.
+    let change = laptop.file(&one, "notes", Duration::from_secs(2));
+    assert!(matches!(change, Change::File { .. }), "{change:?}");
+    assert!(laptop.hears_nothing(Duration::from_secs(1)));
+    wait_for_mirror_status(&sandbox, &|status| !status.contains("may be missing"));
 }
 
 /// `n` paths, each `len` bytes, by number.
@@ -1028,7 +1140,7 @@ fn files_whose_paths_or_link_targets_pass_a_message_cross_in_several_batches() {
     let take_all = |laptop: &mut Laptop, want: &dyn Fn(&Change) -> bool| {
         let mut seen = 0;
         while seen < count {
-            let Ok((id, request)) = laptop.from_relay.recv_timeout(Duration::from_secs(15)) else {
+            let Some((id, request)) = laptop.recv(Duration::from_secs(15)) else {
                 let status = stdout(&sandbox.run(&["mirror", "status"]));
                 panic!("{seen} of {count} crossed:\n{status}");
             };
@@ -1192,7 +1304,7 @@ impl Laptop {
     /// taken.
     fn settle(&mut self, copies: &mut Copies) -> Vec<Change> {
         let mut taken = Vec::new();
-        while let Ok((id, request)) = self.from_relay.recv_timeout(Duration::from_millis(700)) {
+        while let Some((id, request)) = self.recv(Duration::from_millis(700)) {
             let Request::MirrorFolder {
                 folder, changes, ..
             } = request
@@ -1515,7 +1627,7 @@ fn a_laptop_has_at_most_two_mirror_batches_on_their_way_across_its_trees_and_fol
         append(&folder.join("log.jsonl"), "{}\n");
     }
     let mut waiting = Vec::new();
-    while let Ok((id, _)) = laptop.from_relay.recv_timeout(Duration::from_secs(2)) {
+    while let Some((id, _)) = laptop.recv(Duration::from_secs(2)) {
         waiting.push(id);
     }
     assert_eq!(waiting.len(), 2, "{waiting:?}");
@@ -1556,6 +1668,541 @@ fn a_servers_own_folders_follow_its_trees_in_place_of_claudes_and_keels() {
     });
     laptop.settle(&mut copies);
     assert!(copies.get(&claude.join("s.jsonl")).is_none());
+}
+
+/// What a laptop holds of a file of `bytes`, not executable.
+fn held(bytes: &[u8]) -> Option<Held> {
+    Some(Held {
+        hash: *blake3::hash(bytes).as_bytes(),
+        kind: Kind::File,
+    })
+}
+
+/// Waits for the hub to exit, as it does a moment after its last laptop
+/// leaves, so the next laptop to join starts a new one.
+fn hub_gone(sandbox: &Sandbox) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sandbox.processes().is_empty() {
+        assert!(Instant::now() < deadline, "the hub never exited");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+impl Laptop {
+    /// Joins a new hub as a laptop whose copy of `src` holds `head`, takes
+    /// the update, which has no commits to carry, and returns the catch-up's
+    /// request for what it holds, which it answers itself.
+    fn rejoin(sandbox: &Sandbox, src: &Path, copy: &Path, head: &str) -> (Laptop, u64) {
+        let mut laptop = Laptop::start(sandbox);
+        laptop.catches_up = false;
+        laptop.hello(
+            sandbox,
+            Some(vec![Have {
+                source: source(src),
+                oids: vec![head.to_owned()],
+            }]),
+        );
+        let update = laptop.update(sandbox, copy, Duration::from_secs(5));
+        assert!(update.bundle.is_empty(), "{:?}", update.pieces);
+        match laptop.next(Duration::from_secs(5)) {
+            (id, Request::MirrorManifest { .. }) => (laptop, id),
+            (_, other) => panic!("expected the catch-up, got {other:?}"),
+        }
+    }
+
+    /// Takes the catch-up's batches of files until it is done, and returns
+    /// every change in them.
+    fn catch_up(&mut self) -> Vec<Change> {
+        let mut changes = Vec::new();
+        loop {
+            match self.next(Duration::from_secs(10)) {
+                (id, Request::MirrorFiles { changes: batch, .. }) => {
+                    changes.extend(batch);
+                    self.ack(id, Ack::default());
+                }
+                (id, Request::MirrorCaughtUp { .. }) => {
+                    self.ack(id, Ack::default());
+                    return changes;
+                }
+                (_, other) => panic!("expected the catch-up's files, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_laptop_that_reconnects_is_sent_only_the_files_saved_while_it_was_away() {
+    let (sandbox, one, mut laptop) = server_with_a_mirrored_tree("mirror-away");
+    let src = sandbox.dir.join("src/app");
+    let copy = sandbox.dir.join("laptop.git");
+    let head = head(&sandbox, &one);
+    // Untracked files the laptop holds as the server does when it leaves.
+    for (path, text) in [("kept.txt", "kept\n"), ("notes", "notes\n")] {
+        fs::write(one.join(path), text).unwrap();
+        laptop.file(&one, path, Duration::from_secs(2));
+    }
+    drop(laptop);
+    hub_gone(&sandbox);
+
+    // Three saves while it is away: a tracked file, a new one, and one it
+    // holds an older copy of.
+    fs::write(one.join("README"), "away\n").unwrap();
+    fs::write(one.join("new.rs"), "fn main() {}\n").unwrap();
+    fs::write(one.join("notes"), "notes, more\n").unwrap();
+
+    let (mut laptop, id) = Laptop::rejoin(&sandbox, &src, &copy, &head);
+    let holds = vec![
+        Outside {
+            path: "kept.txt".into(),
+            held: held(b"kept\n"),
+        },
+        Outside {
+            path: "notes".into(),
+            held: held(b"notes\n"),
+        },
+    ];
+    laptop.ack(id, manifest(head, holds));
+    let mut changes = laptop.catch_up();
+    changes.sort_by(|a, b| changed(a).cmp(changed(b)));
+    let unpacked: Vec<(String, Vec<u8>)> = changes
+        .iter()
+        .map(|change| match change {
+            Change::File { path, data, .. } => (path.clone(), unpack(data)),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        unpacked,
+        [
+            ("README".to_owned(), b"away\n".to_vec()),
+            ("new.rs".to_owned(), b"fn main() {}\n".to_vec()),
+            ("notes".to_owned(), b"notes, more\n".to_vec()),
+        ]
+    );
+    assert!(laptop.hears_nothing(Duration::from_secs(1)));
+    let status = stdout(&sandbox.run(&["mirror", "status"]));
+    assert!(!status.contains("may be missing"), "{status}");
+}
+
+#[test]
+fn a_laptop_that_reconnects_to_a_restarted_hub_is_sent_only_the_one_file_changed_in_a_large_tree() {
+    let sandbox = server("mirror-large-tree");
+    let src = repo(&sandbox);
+    fs::create_dir_all(src.join("src")).unwrap();
+    for n in 0..2000 {
+        fs::write(src.join(format!("src/f{n}.rs")), format!("// {n}\n")).unwrap();
+    }
+    git(&sandbox, &src, &["add", "src"]);
+    git(&sandbox, &src, &["commit", "-q", "-m", "many"]);
+    let one = tree(&sandbox, "1");
+    add_tree(&sandbox, &src, &one, Some("feature"));
+    let copy = bare(&sandbox);
+    let head = head(&sandbox, &one);
+    let mut laptop = Laptop::start(&sandbox);
+    laptop.hello(&sandbox, Some(Vec::new()));
+    laptop.update(&sandbox, &copy, Duration::from_secs(30));
+    laptop.caught_up();
+    // Uncommitted work the laptop holds when it leaves, which a hub that
+    // starts afresh does not know it sent.
+    fs::write(one.join("README"), "wip\n").unwrap();
+    laptop.file(&one, "README", Duration::from_secs(2));
+    fs::write(one.join("wip.rs"), "// wip\n").unwrap();
+    laptop.file(&one, "wip.rs", Duration::from_secs(2));
+    drop(laptop);
+    hub_gone(&sandbox);
+
+    fs::write(one.join("src/f1234.rs"), "// changed\n").unwrap();
+    let (mut laptop, id) = Laptop::rejoin(&sandbox, &src, &copy, &head);
+    let holds = vec![
+        Outside {
+            path: "README".into(),
+            held: held(b"wip\n"),
+        },
+        Outside {
+            path: "wip.rs".into(),
+            held: held(b"// wip\n"),
+        },
+    ];
+    laptop.ack(id, manifest(head, holds));
+    let changes = laptop.catch_up();
+    let [Change::File { path, data, .. }] = changes.as_slice() else {
+        panic!("{changes:?}");
+    };
+    assert_eq!(path, "src/f1234.rs");
+    assert_eq!(unpack(data), b"// changed\n");
+    assert!(laptop.hears_nothing(Duration::from_secs(1)));
+    // The hello, the repository without a bundle, the catch-up and the
+    // one file: a few KB, not the tree.
+    let read = laptop.read.load(Ordering::SeqCst);
+    assert!(read < 32 * 1024, "{read} B");
+}
+
+#[test]
+fn a_catch_up_removes_what_the_laptop_holds_that_the_server_has_not_or_ignores() {
+    let sandbox = server("mirror-catch-up-removed");
+    let src = repo(&sandbox);
+    fs::write(src.join(".gitignore"), "node_modules/\n").unwrap();
+    fs::write(src.join("LICENSE"), "mine\n").unwrap();
+    git(&sandbox, &src, &["add", ".gitignore", "LICENSE"]);
+    git(&sandbox, &src, &["commit", "-q", "-m", "ignore"]);
+    let one = tree(&sandbox, "1");
+    add_tree(&sandbox, &src, &one, Some("feature"));
+    let copy = bare(&sandbox);
+    // Removed on the server while the laptop was away; and a file the
+    // server ignores, which the laptop holds as untracked.
+    fs::remove_file(one.join("README")).unwrap();
+    fs::create_dir_all(one.join("node_modules")).unwrap();
+    fs::write(one.join("node_modules/x.js"), "x\n").unwrap();
+    // A link out of the tree, through which the laptop's word must not have
+    // the hub look.
+    let elsewhere = sandbox.dir.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("secret"), "secret\n").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, one.join("out")).unwrap();
+
+    let mut laptop = Laptop::start(&sandbox);
+    laptop.catches_up = false;
+    laptop.hello(&sandbox, Some(Vec::new()));
+    laptop.update(&sandbox, &copy, Duration::from_secs(5));
+    let (id, request) = laptop.next(Duration::from_secs(5));
+    assert!(
+        matches!(request, Request::MirrorManifest { .. }),
+        "{request:?}"
+    );
+    let holds = vec![
+        // Untracked there, and gone from the server.
+        Outside {
+            path: "stray.log".into(),
+            held: held(b"stray\n"),
+        },
+        Outside {
+            path: "node_modules/x.js".into(),
+            held: held(b"x\n"),
+        },
+        // Removed there, though the server has it as HEAD does.
+        Outside {
+            path: "LICENSE".into(),
+            held: None,
+        },
+        // Never anything outside the tree, on the laptop's word.
+        Outside {
+            path: "../outside".into(),
+            held: held(b"x\n"),
+        },
+        Outside {
+            path: "out/secret".into(),
+            held: held(b"mine\n"),
+        },
+    ];
+    laptop.ack(id, manifest(head(&sandbox, &one), holds));
+    let mut changes = laptop.catch_up();
+    changes.sort_by(|a, b| changed(a).cmp(changed(b)));
+    let removed = |path: &str| Change::Removed { path: path.into() };
+    assert_eq!(
+        changes,
+        [
+            Change::File {
+                path: "LICENSE".into(),
+                data: pack(b"mine\n"),
+                exec: false,
+            },
+            removed("README"),
+            removed("node_modules/x.js"),
+            Change::Link {
+                path: "out".into(),
+                target: elsewhere.to_str().unwrap().into(),
+            },
+            removed("stray.log"),
+        ]
+    );
+}
+
+#[test]
+fn untracked_files_a_laptop_held_when_it_caught_up_are_removed_there_once_removed_on_the_server() {
+    let (sandbox, _, one, copy) = server_with_a_tree("mirror-catch-up-held");
+    // Saved before the hub started, and held by the laptop as they are.
+    fs::create_dir_all(one.join("gen")).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        fs::write(one.join("gen").join(name), name).unwrap();
+    }
+    let mut laptop = Laptop::start(&sandbox);
+    laptop.catches_up = false;
+    laptop.hello(&sandbox, Some(Vec::new()));
+    laptop.update(&sandbox, &copy, Duration::from_secs(5));
+    let (id, request) = laptop.next(Duration::from_secs(5));
+    assert!(
+        matches!(request, Request::MirrorManifest { .. }),
+        "{request:?}"
+    );
+    let holds = ["a.txt", "b.txt"]
+        .map(|name| Outside {
+            path: format!("gen/{name}"),
+            held: held(name.as_bytes()),
+        })
+        .to_vec();
+    laptop.ack(id, manifest(head(&sandbox, &one), holds));
+    assert_eq!(laptop.catch_up(), []);
+
+    // Removed whole, so its files are known only as the laptop said it
+    // holds them, since the hub never sent them.
+    fs::remove_dir_all(one.join("gen")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut removed = std::collections::BTreeSet::new();
+    while removed.len() < 2 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        for change in laptop.files(&one, left) {
+            let Change::Removed { path } = change else {
+                panic!("{change:?}");
+            };
+            removed.insert(path);
+        }
+    }
+    assert_eq!(
+        removed,
+        ["gen/a.txt".to_owned(), "gen/b.txt".to_owned()].into()
+    );
+}
+
+#[test]
+fn a_catch_up_sends_nothing_while_the_laptops_copy_is_at_another_commit_and_runs_again_with_the_next_save()
+ {
+    let (sandbox, _, one, copy) = server_with_a_tree("mirror-catch-up-head");
+    fs::write(one.join("early"), "early\n").unwrap();
+    let mut laptop = Laptop::start(&sandbox);
+    laptop.catches_up = false;
+    laptop.hello(&sandbox, Some(Vec::new()));
+    laptop.update(&sandbox, &copy, Duration::from_secs(5));
+    let (id, request) = laptop.next(Duration::from_secs(5));
+    assert!(
+        matches!(request, Request::MirrorManifest { .. }),
+        "{request:?}"
+    );
+    // At another commit, as when the tree's HEAD moved on the server while
+    // the copy caught up, so what it holds outside HEAD counts from it.
+    laptop.ack(id, manifest("0".repeat(40), Vec::new()));
+    assert!(laptop.hears_nothing(Duration::from_secs(1)));
+
+    fs::write(one.join("later"), "later\n").unwrap();
+    let (id, request) = laptop.next(Duration::from_secs(2));
+    assert!(
+        matches!(request, Request::MirrorManifest { .. }),
+        "{request:?}"
+    );
+    laptop.ack(id, manifest(head(&sandbox, &one), Vec::new()));
+    let mut sent: Vec<String> = laptop
+        .catch_up()
+        .iter()
+        .map(|change| changed(change).to_owned())
+        .collect();
+    sent.sort();
+    assert_eq!(sent, ["early", "later"]);
+}
+
+#[test]
+fn a_catch_up_sends_a_transcript_from_the_laptops_length_or_whole_once_its_start_differs() {
+    let sandbox = server("mirror-catch-up-folder");
+    let src = repo(&sandbox);
+    let one = tree(&sandbox, "1");
+    add_tree(&sandbox, &src, &one, Some("feature"));
+    let copy = bare(&sandbox);
+    let folder = transcripts(&sandbox, &one);
+    fs::create_dir_all(&folder).unwrap();
+    // Longer than the start a catch-up compares, and grown since the
+    // laptop's copy.
+    let lines: String = (0..1000).map(|n| format!("{{\"n\":{n:090}}}\n")).collect();
+    assert!(lines.len() > 64 * 1024);
+    let grown = folder.join("grown.jsonl");
+    fs::write(&grown, &lines).unwrap();
+    append(&grown, "{\"n\":\"new\"}\n");
+    // Rewritten on the server since: the laptop's copy starts otherwise.
+    fs::write(folder.join("rewritten.jsonl"), "{\"compacted\":true}\n").unwrap();
+    fs::write(folder.join("meta.json"), "{}").unwrap();
+    // A folder that leads out of it on the server, through which the
+    // laptop's word must not have the hub read.
+    let outside = sandbox.dir.join("secrets");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("key.json"), "{\"secret\":true}").unwrap();
+    std::os::unix::fs::symlink(&outside, folder.join("out")).unwrap();
+
+    let mut laptop = Laptop::start(&sandbox);
+    laptop.catches_up = false;
+    laptop.hello(&sandbox, Some(Vec::new()));
+    laptop.update(&sandbox, &copy, Duration::from_secs(5));
+    let (id, request) = laptop.next(Duration::from_secs(5));
+    assert!(
+        matches!(request, Request::MirrorManifest { .. }),
+        "{request:?}"
+    );
+    let kept = |path: &str, bytes: &[u8], compared: usize| Kept {
+        path: path.into(),
+        len: bytes.len() as u64,
+        hash: *blake3::hash(&bytes[..compared]).as_bytes(),
+    };
+    let old = b"{\"session\":1}\n";
+    let ack = Ack {
+        manifest: Some(Box::new(Manifest {
+            head: head(&sandbox, &one),
+            files: Vec::new(),
+            folders: vec![Holding {
+                folder: folder.to_str().unwrap().into(),
+                files: vec![
+                    kept("grown.jsonl", lines.as_bytes(), 64 * 1024),
+                    kept("rewritten.jsonl", old, old.len()),
+                    kept("meta.json", b"{}", 2),
+                    kept("gone.json", b"{}", 2),
+                    kept("out/key.json", b"{}", 2),
+                ],
+            }],
+        })),
+        ..Ack::default()
+    };
+    laptop.ack(id, ack);
+    let mut changes = Vec::new();
+    while let Some((id, request)) = laptop.recv(Duration::from_secs(1)) {
+        match request {
+            Request::MirrorFolder { changes: batch, .. } => changes.extend(batch),
+            Request::MirrorCaughtUp { .. } => {}
+            other => panic!("expected the folder's catch-up, got {other:?}"),
+        }
+        laptop.ack(id, Ack::default());
+    }
+    changes.sort_by(|a, b| changed(a).cmp(changed(b)));
+    let [
+        Change::Removed { path: gone },
+        Change::Append {
+            path: appended,
+            offset,
+            data: added,
+        },
+        Change::File {
+            path: whole,
+            data: rewritten,
+            ..
+        },
+    ] = changes.as_slice()
+    else {
+        panic!("{changes:?}");
+    };
+    assert_eq!(gone, "gone.json");
+    assert_eq!(
+        (appended.as_str(), *offset),
+        ("grown.jsonl", lines.len() as u64)
+    );
+    assert_eq!(unpack(added), b"{\"n\":\"new\"}\n");
+    assert_eq!(whole, "rewritten.jsonl");
+    assert_eq!(unpack(rewritten), b"{\"compacted\":true}\n");
+}
+
+#[test]
+fn a_laptop_holding_a_copy_of_a_repository_the_server_no_longer_has_is_told_to_remove_it() {
+    let (sandbox, src, _, copy) = server_with_a_tree("mirror-gone");
+    // A repository with a tree under the roots that cannot be read, which
+    // says nothing of whether it is gone, so the laptop keeps its copy.
+    let broken = sandbox.dir.join("src/broken");
+    fs::create_dir_all(&broken).unwrap();
+    git(&sandbox, &broken, &["init", "-q", "-b", "main"]);
+    commit(&sandbox, &broken, "one");
+    let path = sandbox.dir.join(".treehouse/broken/1/broken");
+    add_tree(&sandbox, &broken, &path, Some("feature"));
+    let unread = source(&broken);
+    fs::write(broken.join(".git/config"), "[[[not git's\n").unwrap();
+    let mut laptop = Laptop::start(&sandbox);
+    laptop.hello(
+        &sandbox,
+        Some(vec![
+            Have {
+                source: "/srv/elsewhere.git".into(),
+                oids: Vec::new(),
+            },
+            Have {
+                source: unread,
+                oids: Vec::new(),
+            },
+            Have {
+                source: source(&src),
+                oids: Vec::new(),
+            },
+        ]),
+    );
+    assert_eq!(
+        told_gone(&sandbox, &mut laptop, &copy),
+        ["/srv/elsewhere.git"]
+    );
+}
+
+/// The repositories a laptop that has joined is told to remove, taking the
+/// server's repositories into `copy` as they come.
+fn told_gone(sandbox: &Sandbox, laptop: &mut Laptop, copy: &Path) -> Vec<String> {
+    let mut gone = Vec::new();
+    let mut bundle = Vec::new();
+    while let Some((id, request)) = laptop.recv(Duration::from_secs(2)) {
+        let ack = match request {
+            Request::MirrorGone { repo } => {
+                gone.push(repo);
+                Ack::default()
+            }
+            Request::MirrorPiece { data, .. } => {
+                bundle.extend(data);
+                Ack::default()
+            }
+            Request::Mirror { repo, .. } => {
+                let update = Update {
+                    id,
+                    repo,
+                    bundle: std::mem::take(&mut bundle),
+                    pieces: Vec::new(),
+                };
+                laptop.answer(sandbox, copy, &update);
+                continue;
+            }
+            other => panic!("{other:?}"),
+        };
+        laptop.ack(id, ack);
+    }
+    gone
+}
+
+#[test]
+fn a_laptop_keeps_every_copy_when_a_root_is_missing_or_a_tree_leads_to_no_repository() {
+    for case in ["missing root", "lost tree"] {
+        let (sandbox, src, _, copy) = server_with_a_tree("mirror-gone-incomplete");
+        if case == "missing root" {
+            fs::create_dir_all(sandbox.dir.join(".config/tether")).unwrap();
+            sandbox.write(
+                ".config/tether/mirror.toml",
+                "roots = [\"~/.treehouse\", \"~/unmounted\"]\n",
+            );
+        } else {
+            // A tree whose repository cannot be found from it, which may be
+            // the repository a copy is of.
+            let lost = sandbox.dir.join(".treehouse/lost/1/lost");
+            fs::create_dir_all(&lost).unwrap();
+            fs::write(
+                lost.join(".git"),
+                "gitdir: /srv/elsewhere.git/worktrees/lost\n",
+            )
+            .unwrap();
+        }
+        let mut laptop = Laptop::start(&sandbox);
+        laptop.hello(
+            &sandbox,
+            Some(vec![
+                Have {
+                    source: "/srv/elsewhere.git".into(),
+                    oids: Vec::new(),
+                },
+                Have {
+                    source: source(&src),
+                    oids: Vec::new(),
+                },
+            ]),
+        );
+        assert_eq!(
+            told_gone(&sandbox, &mut laptop, &copy),
+            Vec::<String>::new(),
+            "{case}"
+        );
+    }
 }
 
 /// A `tether connect` whose stand-in ssh passes what the test writes to
@@ -1800,6 +2447,7 @@ fn a_laptop_puts_each_tree_at_its_path_then_moves_only_its_head_and_index() {
         state: TreeState::Behind(2),
         stale: false,
         skipped: Vec::new(),
+        caught_up: None,
     }];
     let frame = wire::frame(&Message::Ack {
         id,
@@ -1814,7 +2462,7 @@ fn a_laptop_puts_each_tree_at_its_path_then_moves_only_its_head_and_index() {
     assert_eq!(
         status,
         format!(
-            "mirror: on, 1 tree\n  {}: on main at {}, 2 commits behind\n",
+            "mirror: on, 1 tree\n  {}: on main at {}, 2 commits behind, not caught up yet\n",
             one.display(),
             &head[..10]
         )
@@ -2323,4 +2971,170 @@ fn a_laptop_writes_into_the_folders_its_own_mirror_toml_names_each_ending_in_the
         "{ack:?}"
     );
     assert!(!notes.join("more").exists());
+}
+
+#[test]
+fn a_laptop_lists_what_its_tree_holds_outside_head_records_its_catch_up_and_removes_a_copy_gone_from_the_server()
+ {
+    let (sandbox, src, mut connect) = laptop("mirror-laptop-catch-up");
+    fs::write(src.join("two"), "two\n").unwrap();
+    git(&sandbox, &src, &["add", "two"]);
+    git(&sandbox, &src, &["commit", "-q", "-m", "two"]);
+    let one = tree(&sandbox, "1");
+    let nine = tree(&sandbox, "9");
+    let head = head(&sandbox, &src);
+    let repo = sent(
+        &src,
+        &head,
+        vec![at(&one, Some("main"), &head), at(&nine, None, &head)],
+    );
+    let ack = connect.mirror(&sandbox, &src, &repo, &["main"]);
+    assert_eq!(ack.error, None, "{ack:?}");
+
+    // Changed, removed, new, a link, and what git ignores, which is left out.
+    fs::write(one.join("README"), "mine\n").unwrap();
+    fs::remove_file(one.join("two")).unwrap();
+    fs::write(one.join("new.rs"), "fn main() {}\n").unwrap();
+    fs::write(one.join(".gitignore"), "*.log\n").unwrap();
+    fs::write(one.join("debug.log"), "noise\n").unwrap();
+    std::os::unix::fs::symlink("README", one.join("go")).unwrap();
+    // Its folder: a transcript longer than the start a catch-up compares,
+    // and a file whole.
+    let folder = transcripts(&sandbox, &one);
+    fs::create_dir_all(folder.join("s/subagents")).unwrap();
+    let lines: String = (0..1000).map(|n| format!("{{\"n\":{n:090}}}\n")).collect();
+    fs::write(folder.join("s.jsonl"), &lines).unwrap();
+    fs::write(folder.join("s/subagents/a.jsonl"), "{}\n").unwrap();
+    fs::write(folder.join("meta.json"), "{}").unwrap();
+
+    let ask = |connect: &mut Connect| {
+        connect.request(Request::MirrorManifest {
+            repo: repo.source.clone(),
+            tree: one.to_str().unwrap().into(),
+        })
+    };
+    let ack = ask(&mut connect);
+    assert_eq!(ack.error, None, "{ack:?}");
+    let manifest = ack.manifest.unwrap();
+    assert_eq!(manifest.head, head);
+    let outside = |path: &str, held: Option<Held>| Outside {
+        path: path.into(),
+        held,
+    };
+    let mut files = manifest.files;
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(
+        files,
+        [
+            outside(".gitignore", self::held(b"*.log\n")),
+            outside("README", self::held(b"mine\n")),
+            outside(
+                "go",
+                Some(Held {
+                    hash: *blake3::hash(b"README").as_bytes(),
+                    kind: Kind::Link,
+                })
+            ),
+            outside("new.rs", self::held(b"fn main() {}\n")),
+            outside("two", None),
+        ]
+    );
+    let [Holding { folder: at, files }] = manifest.folders.as_slice() else {
+        panic!("{:?}", manifest.folders);
+    };
+    assert_eq!(Path::new(at), folder);
+    let mut files = files.clone();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let kept = |path: &str, len: usize, compared: &[u8]| Kept {
+        path: path.into(),
+        len: len as u64,
+        hash: *blake3::hash(compared).as_bytes(),
+    };
+    assert_eq!(
+        files,
+        [
+            kept("meta.json", 2, b"{}"),
+            kept("s.jsonl", lines.len(), &lines.as_bytes()[..64 * 1024]),
+            kept("s/subagents/a.jsonl", 3, b"{}\n"),
+        ]
+    );
+
+    // When it caught up, kept on this disk and shown by `tether mirror
+    // status`.
+    let ack = connect.request(Request::MirrorCaughtUp {
+        repo: repo.source.clone(),
+        tree: one.to_str().unwrap().into(),
+    });
+    assert_eq!(ack.error, None, "{ack:?}");
+    let kept = fs::read_to_string(
+        sandbox
+            .dir
+            .join(".local/state/tether/mirror/caught-up.json"),
+    )
+    .unwrap();
+    assert!(kept.contains(one.to_str().unwrap()), "{kept}");
+    let status = sandbox
+        .tether(&["mirror", "status"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let Message::Request {
+        id,
+        request: Request::MirrorStatus,
+    } = connect.next()
+    else {
+        panic!("expected a mirror status request");
+    };
+    let trees = vec![TreeStatus {
+        path: one.to_str().unwrap().into(),
+        branch: Some("main".into()),
+        oid: head.clone(),
+        state: TreeState::InStep,
+        stale: false,
+        skipped: Vec::new(),
+        caught_up: None,
+    }];
+    let frame = wire::frame(&Message::Ack {
+        id,
+        ack: Ack {
+            laptop: Some("mac".into()),
+            trees,
+            ..Ack::default()
+        },
+    });
+    connect.to.write_all(&frame).unwrap();
+    let status = stdout(&status.wait_with_output().unwrap());
+    assert!(
+        status.contains(&format!(
+            "{}: on main at {}, in step, caught up ",
+            one.display(),
+            &head[..10]
+        )) && status.contains(" s ago\n"),
+        "{status}"
+    );
+
+    // Neither listed nor removed while this laptop is in charge.
+    let writer = sandbox.dir.join(".local/state/tether/mirror/writer");
+    fs::write(&writer, "").unwrap();
+    assert!(ask(&mut connect).error.is_some());
+    let gone = |connect: &mut Connect| {
+        connect.request(Request::MirrorGone {
+            repo: repo.source.clone(),
+        })
+    };
+    assert!(gone(&mut connect).error.is_some());
+    assert!(one.join("new.rs").exists());
+
+    // Gone from the server: the tree and the copy go, and only those, so a
+    // folder of the user's now at a tree's path stays.
+    fs::remove_file(&writer).unwrap();
+    fs::remove_dir_all(&nine).unwrap();
+    fs::create_dir_all(&nine).unwrap();
+    fs::write(nine.join("notes"), "mine\n").unwrap();
+    let ack = gone(&mut connect);
+    assert_eq!(ack.error, None, "{ack:?}");
+    assert!(!one.exists());
+    let repos = sandbox.dir.join(".local/state/tether/mirror/repos");
+    assert_eq!(fs::read_dir(&repos).unwrap().count(), 0);
+    assert_eq!(fs::read_to_string(nine.join("notes")).unwrap(), "mine\n");
 }

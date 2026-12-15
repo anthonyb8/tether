@@ -97,6 +97,20 @@ pub enum Request {
         folder: String,
         changes: Vec<Change>,
     },
+    /// Asks what the laptop's copy of the tree at `tree`, a worktree of the
+    /// copy of `repo`, holds that git on the server cannot tell: its HEAD,
+    /// each file it holds outside HEAD, and each file in its folders.
+    /// Answered with [`Ack::manifest`], so the hub sends only what differs,
+    /// on every join and whenever the tree's files may have gone unseen.
+    MirrorManifest { repo: String, tree: String },
+    /// Sent once the laptop's copy of the tree at `tree` holds what the
+    /// server's does, after a [`Request::MirrorManifest`], so it records
+    /// when for `tether mirror status`.
+    MirrorCaughtUp { repo: String, tree: String },
+    /// A repository the laptop holds a copy of that the server no longer
+    /// has a tree of under its roots, so the laptop removes the copy and
+    /// its trees, unless it is in charge.
+    MirrorGone { repo: String },
 }
 
 /// A BLAKE3 hash, which names an image's bytes wherever they are kept.
@@ -137,6 +151,13 @@ impl Request {
             Request::MirrorFiles { .. } | Request::MirrorFolder { .. } => Duration::from_secs(120),
             // A save's budget is 2 s; this long means it is not coming.
             Request::MirrorProbe { .. } => Duration::from_secs(5),
+            // git reads every file of a large tree the first time after its
+            // index was reset, and each file listed is hashed.
+            Request::MirrorManifest { .. } => Duration::from_secs(120),
+            // Records a time.
+            Request::MirrorCaughtUp { .. } => Duration::from_secs(10),
+            // Removes the files of each of the copy's trees.
+            Request::MirrorGone { .. } => Duration::from_secs(60),
         }
     }
 
@@ -152,7 +173,10 @@ impl Request {
             | Request::MirrorPiece { .. }
             | Request::Mirror { .. }
             | Request::MirrorFiles { .. }
-            | Request::MirrorFolder { .. } => Stream::Bulk,
+            | Request::MirrorFolder { .. }
+            | Request::MirrorManifest { .. }
+            | Request::MirrorCaughtUp { .. }
+            | Request::MirrorGone { .. } => Stream::Bulk,
             _ => Stream::Control,
         }
     }
@@ -176,6 +200,9 @@ impl Request {
                 | Request::MirrorFiles { .. }
                 | Request::MirrorProbe { .. }
                 | Request::MirrorFolder { .. }
+                | Request::MirrorManifest { .. }
+                | Request::MirrorCaughtUp { .. }
+                | Request::MirrorGone { .. }
         )
     }
 }
@@ -329,6 +356,66 @@ pub struct Ack {
     /// For a mirror folder request: each append that did not apply, as the
     /// laptop's copy had another length, so the hub sends from there.
     pub lengths: Vec<Length>,
+    /// For a mirror manifest request: what the laptop's copy of the tree
+    /// holds; boxed, as every other ack is far smaller.
+    pub manifest: Option<Box<Manifest>>,
+}
+
+/// What a laptop's copy of a tree holds that git on the server cannot
+/// tell. Everything else is read from the laptop's own disk, so nothing of
+/// it is kept between joins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    /// The commit the copy's HEAD names, which the files outside it are
+    /// counted against.
+    pub head: String,
+    /// Each file the copy holds outside HEAD: changed, removed, or
+    /// untracked and not ignored.
+    pub files: Vec<Outside>,
+    /// Each of the tree's folders outside it that is there, by its path.
+    pub folders: Vec<Holding>,
+}
+
+/// A file of a tree outside its HEAD, by its path in the tree, and what is
+/// there, `None` when it is removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outside {
+    pub path: String,
+    pub held: Option<Held>,
+}
+
+/// A file as the laptop holds it: by its hash, so one it holds is not sent
+/// again, and its kind, so a mode changed alone is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    /// The BLAKE3 hash of its bytes, or of its target for a link.
+    pub hash: Hash,
+    pub kind: Kind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    File,
+    Exec,
+    Link,
+}
+
+/// A tree's folder outside it, and each file in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Holding {
+    pub folder: String,
+    pub files: Vec<Kept>,
+}
+
+/// A file in a tree's folder, by its path in the folder: its length, and
+/// the BLAKE3 hash of its first [`crate::mirror::PREFIX`] bytes when it
+/// only grows, so one rewritten on the server is sent whole rather than
+/// added to, and of all of them otherwise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kept {
+    pub path: String,
+    pub len: u64,
+    pub hash: Hash,
 }
 
 /// A repository on the server, whole, as the mirror sends it.
@@ -411,6 +498,9 @@ pub struct TreeStatus {
     /// Files left on the server as too large to send, by their paths in
     /// the tree.
     pub skipped: Vec<String>,
+    /// When the laptop's copy last caught up with the server's, in seconds
+    /// since the Unix epoch, as the laptop recorded it; filled in there.
+    pub caught_up: Option<u64>,
 }
 
 impl TreeStatus {
@@ -422,6 +512,7 @@ impl TreeStatus {
             state,
             stale: false,
             skipped: Vec::new(),
+            caught_up: None,
         }
     }
 }

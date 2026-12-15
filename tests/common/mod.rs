@@ -514,6 +514,56 @@ pub mod wire {
             folder: String,
             changes: Vec<Change>,
         },
+        MirrorManifest {
+            repo: String,
+            tree: String,
+        },
+        MirrorCaughtUp {
+            repo: String,
+            tree: String,
+        },
+        MirrorGone {
+            repo: String,
+        },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Manifest {
+        pub head: String,
+        pub files: Vec<Outside>,
+        pub folders: Vec<Holding>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Outside {
+        pub path: String,
+        pub held: Option<Held>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Held {
+        pub hash: [u8; 32],
+        pub kind: Kind,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Kind {
+        File,
+        Exec,
+        Link,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Holding {
+        pub folder: String,
+        pub files: Vec<Kept>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Kept {
+        pub path: String,
+        pub len: u64,
+        pub hash: [u8; 32],
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -599,6 +649,7 @@ pub mod wire {
         pub state: TreeState,
         pub stale: bool,
         pub skipped: Vec<String>,
+        pub caught_up: Option<u64>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -643,6 +694,7 @@ pub mod wire {
         pub mirror_cpu_us: Option<u64>,
         pub mirror_bytes: Option<u64>,
         pub lengths: Vec<Length>,
+        pub manifest: Option<Box<Manifest>>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

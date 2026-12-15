@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use super::server::{Server, Source};
+use super::server::{Server, Source, Walk};
 use super::{branches, git_in, refs, remotes};
 use crate::bench::Charge;
 use crate::inotify::{Event, Inotify};
@@ -65,8 +65,9 @@ fn watch(server: &Arc<Server>) -> Result<()> {
     let charge = Charge::start();
     let mut layout = Vec::new();
     let mut repos = BTreeSet::new();
+    let mut whole = server.roots.iter().all(|root| root.is_dir());
     for root in server.watched().iter().filter(|root| root.is_dir()) {
-        walk(root, 0, &mut layout, &mut repos);
+        walk(root, 0, &mut layout, &mut repos, &mut whole);
     }
     let inotify = Inotify::new()?;
     let mut scopes = HashMap::new();
@@ -117,8 +118,11 @@ fn watch(server: &Arc<Server>) -> Result<()> {
     }
     // Read once the watches are up, so a change made before them is not
     // missed.
+    let mut unread = BTreeSet::new();
     for dir in &repos {
-        publish(server, dir);
+        if !publish(server, dir) {
+            unread.extend(dir.to_str().map(str::to_owned));
+        }
     }
     // A repository with no tree under the roots any more goes once more,
     // without its trees, so the laptop removes its copies of them.
@@ -144,6 +148,14 @@ fn watch(server: &Arc<Server>) -> Result<()> {
                 .collect(),
         });
     }
+    server.walked(Walk {
+        found: repos
+            .iter()
+            .filter_map(|dir| dir.to_str().map(str::to_owned))
+            .collect(),
+        unread,
+        whole,
+    });
 
     drop(charge);
     loop {
@@ -215,10 +227,18 @@ pub(super) fn vanished(err: &anyhow::Error) -> bool {
 }
 
 /// Finds, below `dir`, the folders above the trees and each tree's
-/// repository, by its git directory.
-fn walk(dir: &Path, depth: usize, layout: &mut Vec<PathBuf>, repos: &mut BTreeSet<PathBuf>) {
+/// repository, by its git directory, clearing `whole` when a folder could
+/// not be read or a tree's repository found.
+fn walk(
+    dir: &Path,
+    depth: usize,
+    layout: &mut Vec<PathBuf>,
+    repos: &mut BTreeSet<PathBuf>,
+    whole: &mut bool,
+) {
     layout.push(dir.to_path_buf());
     let Ok(entries) = fs::read_dir(dir) else {
+        *whole = false;
         return;
     };
     for entry in entries.flatten() {
@@ -228,14 +248,13 @@ fn walk(dir: &Path, depth: usize, layout: &mut Vec<PathBuf>, repos: &mut BTreeSe
         }
         let path = entry.path();
         match fs::symlink_metadata(path.join(".git")) {
-            Ok(meta) if meta.is_file() => {
-                if let Some(repo) = repo_of(&path) {
-                    repos.insert(repo);
-                }
-            }
+            Ok(meta) if meta.is_file() => match repo_of(&path) {
+                Some(repo) => drop(repos.insert(repo)),
+                None => *whole = false,
+            },
             // A clone of its own rather than a worktree: not mirrored.
             Ok(_) => {}
-            Err(_) if depth < DEPTH => walk(&path, depth + 1, layout, repos),
+            Err(_) if depth < DEPTH => walk(&path, depth + 1, layout, repos, whole),
             Err(_) => {}
         }
     }
@@ -249,10 +268,18 @@ fn repo_of(tree: &Path) -> Option<PathBuf> {
     admin.join(common.trim_end()).canonicalize().ok()
 }
 
-fn publish(server: &Arc<Server>, dir: &Path) {
+/// Reads the repository at `dir` and sends it on, or says why not; false
+/// when it could not be read.
+fn publish(server: &Arc<Server>, dir: &Path) -> bool {
     match read(dir, &server.watched()) {
-        Ok(source) => server.publish(source),
-        Err(err) => eprintln!("tether hub: the mirror could not read a repository: {err:#}"),
+        Ok(source) => {
+            server.publish(source);
+            true
+        }
+        Err(err) => {
+            eprintln!("tether hub: the mirror could not read a repository: {err:#}");
+            false
+        }
     }
 }
 
