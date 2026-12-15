@@ -127,11 +127,14 @@ fn forward(to_laptop: Option<&Arc<Link>>, upgrade: Option<&str>, request: Reques
         return Ack::error(upgrade.unwrap_or_default());
     };
     let usage = request == Request::Usage;
+    let _charge = request.is_mirror().then(crate::bench::Charge::start);
     let ack = hub::answer(link.request(request), "the laptop");
     if usage && ack.error.is_none() {
         return Ack {
-            relay_cpu_us: crate::bench::cpu_us(),
+            relay_cpu_us: crate::bench::idle_cpu_us(),
             link_bytes: Some(link.bytes()),
+            mirror_cpu_us: Some(ack.mirror_cpu_us.unwrap_or(0) + crate::bench::mirror_cpu_us()),
+            mirror_bytes: Some(link.mirror_bytes()),
             ..ack
         };
     }

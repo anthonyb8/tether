@@ -22,6 +22,7 @@ use anyhow::{Context, Result};
 
 use super::server::{Server, Source};
 use super::{branches, git_in, refs, remotes};
+use crate::bench::Charge;
 use crate::inotify::{Event, Inotify};
 use crate::protocol::{Branch, Ref, Remote, Repo, Tree};
 
@@ -61,12 +62,13 @@ pub fn run(server: &Arc<Server>) {
 
 /// Watches the trees as they are now, until that changes.
 fn watch(server: &Arc<Server>) -> Result<()> {
+    let charge = Charge::start();
     let mut layout = Vec::new();
     let mut repos = BTreeSet::new();
-    for root in server.roots.iter().filter(|root| root.is_dir()) {
+    for root in server.watched().iter().filter(|root| root.is_dir()) {
         walk(root, 0, &mut layout, &mut repos);
     }
-    let mut inotify = Inotify::new()?;
+    let inotify = Inotify::new()?;
     let mut scopes = HashMap::new();
     let mut add = |path: &Path, mask: u32, scope: Scope| match inotify.add(path, mask) {
         Ok(wd) => {
@@ -143,9 +145,12 @@ fn watch(server: &Arc<Server>) -> Result<()> {
         });
     }
 
+    drop(charge);
     loop {
         let mut dirty = BTreeSet::new();
-        for event in settle(&mut inotify)? {
+        let events = settle(&inotify)?;
+        let _charge = Charge::start();
+        for event in events {
             let watch_gone = libc::IN_Q_OVERFLOW
                 | libc::IN_IGNORED
                 | libc::IN_DELETE_SELF
@@ -185,7 +190,7 @@ fn watch(server: &Arc<Server>) -> Result<()> {
 }
 
 /// The events from now until [`SETTLE`] after the first.
-fn settle(inotify: &mut Inotify) -> Result<Vec<Event>> {
+fn settle(inotify: &Inotify) -> Result<Vec<Event>> {
     let mut events = inotify.read()?;
     let deadline = Instant::now() + SETTLE;
     loop {
@@ -200,7 +205,7 @@ fn settle(inotify: &mut Inotify) -> Result<Vec<Event>> {
 }
 
 /// Whether a watch failed because its folder is not there to watch.
-fn vanished(err: &anyhow::Error) -> bool {
+pub(super) fn vanished(err: &anyhow::Error) -> bool {
     err.downcast_ref::<std::io::Error>().is_some_and(|err| {
         matches!(
             err.kind(),
@@ -245,7 +250,7 @@ fn repo_of(tree: &Path) -> Option<PathBuf> {
 }
 
 fn publish(server: &Arc<Server>, dir: &Path) {
-    match read(dir, &server.roots) {
+    match read(dir, &server.watched()) {
         Ok(source) => server.publish(source),
         Err(err) => eprintln!("tether hub: the mirror could not read a repository: {err:#}"),
     }

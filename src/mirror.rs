@@ -10,10 +10,18 @@
 //! for each, in tether's state directory, with each tree a worktree of it,
 //! and never touches a clone of the user's.
 //!
+//! Each tree's working files follow within 2 s of each save: the hub
+//! watches every folder of each tree that git does not ignore ([`files`]),
+//! and sends each file saved, tracked or untracked and not ignored, whole
+//! and compressed, and each one removed; the laptop writes them into its
+//! copy of the tree.
+//!
 //! Settings live in `~/.config/tether/mirror.toml`, apart from
 //! `config.toml`, which an older tether would refuse for a key it does not
 //! know: `enabled` on the laptop, `roots` on the server.
 
+#[cfg(target_os = "linux")]
+mod files;
 pub mod laptop;
 #[cfg(target_os = "linux")]
 pub mod server;
@@ -252,6 +260,50 @@ fn check(cmd: &Command, out: &Output) -> Result<()> {
     )
 }
 
+/// The folder `tether bench` saves its probe in, a tree of a repository of
+/// tether's own, which the hub mirrors as it does the trees under the
+/// roots, so the probe goes the way a save does.
+#[cfg(target_os = "linux")]
+pub fn probe_root() -> Result<PathBuf> {
+    Ok(config::state_dir()?.join("probe"))
+}
+
+/// The probe's tree, made the first time.
+#[cfg(target_os = "linux")]
+pub fn probe_tree() -> Result<PathBuf> {
+    let root = probe_root()?;
+    let tree = root.join("tree");
+    if tree.join(".git").is_file() {
+        return Ok(tree);
+    }
+    // A repository with a folder of its own, which the hub does not
+    // mirror, as it mirrors only linked worktrees.
+    let repo = root.join("repo");
+    if !repo.join(".git").is_dir() {
+        std::fs::create_dir_all(&repo)
+            .with_context(|| format!("could not create {}", repo.display()))?;
+        run(git().arg("-C").arg(&repo).args(["init", "--quiet"]))?;
+        run(git().arg("-C").arg(&repo).args([
+            "-c",
+            "user.name=tether",
+            "-c",
+            "user.email=tether@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "--message=tether bench's probe",
+        ]))?;
+    }
+    run(git()
+        .arg("-C")
+        .arg(&repo)
+        .args(["worktree", "add", "--quiet", "--detach"])
+        .arg(&tree))?;
+    Ok(tree)
+}
+
 /// The socket a running `tether connect` answers the laptop's mirror
 /// commands on.
 fn socket_path() -> Result<PathBuf> {
@@ -324,6 +376,14 @@ fn print_trees(trees: &[TreeStatus]) {
             Some(branch) => format!("on {branch} at {short}"),
             None => format!("detached at {short}"),
         };
-        println!("  {}: {head}, {}", tree.path, tree.state);
+        let stale = if tree.stale {
+            "; some files saved on the server may be missing from the laptop until a catch-up"
+        } else {
+            ""
+        };
+        println!("  {}: {head}, {}{stale}", tree.path, tree.state);
+        for file in &tree.skipped {
+            println!("    not sent, over 32 MiB compressed: {file}");
+        }
     }
 }

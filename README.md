@@ -77,6 +77,7 @@ Several laptops can be connected at once, and `tether status` lists each, the mo
 The most recent gets the tabs and notifications, and the one before takes over again when it leaves.
 On the server one `tether hub` serves every connected laptop: the first laptop's relay starts it as a systemd user service started by its socket (`tether-hub.socket` and `tether-hub.service` in `~/.config/systemd/user`), or as a plain process where there is no user systemd, and it exits a moment after the last laptop leaves.
 `bench` takes about 10 seconds, or `--window <secs>` plus a moment, and prints one line per budget with what it measured for the most recent laptop: the round trip to it (median under 100 ms), idle CPU of `tether connect` on the laptop and of tether on the server, the hub and that laptop's relay together (each under 0.5%), tether's own messages on the idle link (under 1024 B a minute; ssh's keepalives are not counted), and how long 1 MB takes to cross from that laptop to the server on the link, as a screenshot's bytes do (under 1 s); it times that transfer alone, not noticing the file, reading it or saving it on the server.
+With the mirror on, it also times a file saved in a tree of its own in `~/.local/state/tether/probe` until a laptop with the mirror on has it (under 2 s), and reports the CPU and bytes the mirror used in the window on a line of its own, which the idle lines leave out, so an agent at work does not fail them.
 
 ## Share the clipboard
 
@@ -155,6 +156,13 @@ A remote that is a path on the server's disk, rather than a URL to another machi
 A repository's first copy goes as a full bundle, in pieces of 16 MiB on the link's bulk stream, so tabs and the clipboard are never held up behind it, and that copy can take a while for a large repository.
 On the laptop each repository is a repository of tether's own in `~/.local/state/tether/mirror/repos` (`$XDG_STATE_HOME/tether` when set), and each tree a worktree of it; tether never touches a clone of yours.
 When a tree's HEAD moves on the server, only its branch, HEAD and index move on the laptop, never its files; a new tree is checked out once as it is added.
+Its working files follow on their own: each file saved in a tree on the server, tracked or untracked and not ignored by git, is on the laptop at the same path within 2 seconds, and each one removed is removed there, with any folder it leaves empty.
+The hub watches every folder of each tree with inotify, leaving out the folders `.gitignore` ignores, such as `node_modules` or `target`, so nothing polls and nothing ignored ever crosses.
+A burst of saves, as a formatter or a checkout makes, goes in one batch once the files are quiet for 200 ms, or each second while they are not; a rename goes as the old path removed and the new one saved.
+Each file goes whole and compressed on the bulk stream, keeping its executable bit, and a link as a link; one saved again unchanged is not sent again.
+A file over 32 MiB once compressed is not sent, and `tether mirror status` names it.
+Only saves made while the hub runs cross: files already changed when it starts wait for a catch-up, and so do any saved while inotify dropped events or after a `.gitignore` changed which folders count, which `tether mirror status` marks.
+The laptop writes each file beside its place and moves it in whole, only inside a tree tether made there.
 A tree removed on the server is removed on the laptop too.
 A folder at a tree's path that tether did not make, any folder whose `.git` does not point into tether's repositories, is left untouched, and `tether mirror status` names it.
 With `enabled` unset, nothing is sent to the laptop.

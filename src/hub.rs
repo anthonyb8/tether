@@ -302,6 +302,7 @@ impl Hub {
         let acks = match serde_json::from_str::<Request>(&line) {
             Ok(Request::Status) => self.status(),
             Ok(Request::MirrorStatus) => self.mirror_status(),
+            Ok(Request::MirrorProbe { path, hash }) => vec![self.mirror_probe(&path, &hash)],
             Ok(request) => self.forward(request).into_iter().collect(),
             Err(err) => vec![Ack::error(format!("bad request: {err}"))],
         };
@@ -623,6 +624,16 @@ impl Hub {
         vec![Ack::error(MIRROR_OFF)]
     }
 
+    /// Answers `tether bench`'s probe once a laptop holds it.
+    fn mirror_probe(&self, path: &str, hash: &Hash) -> Ack {
+        #[cfg(target_os = "linux")]
+        if let Some(mirror) = &self.mirror {
+            return mirror.probe(path, hash);
+        }
+        let _ = (path, hash);
+        Ack::error(MIRROR_OFF)
+    }
+
     /// The mirror's ack for the laptop on `link`, for `tether mirror
     /// status` there.
     fn mirror_status_for(&self, link: &Arc<Link>) -> Ack {
@@ -670,8 +681,11 @@ impl Hub {
             return Some(Ack {
                 relay_cpu_us: ack
                     .relay_cpu_us
-                    .zip(crate::bench::cpu_us())
+                    .zip(crate::bench::idle_cpu_us())
                     .map(|(relay, hub)| relay + hub),
+                mirror_cpu_us: ack
+                    .mirror_cpu_us
+                    .map(|others| others + crate::bench::mirror_cpu_us()),
                 ..ack
             });
         }

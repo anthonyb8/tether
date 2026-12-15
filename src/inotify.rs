@@ -55,6 +55,13 @@ impl Inotify {
         Ok(watch)
     }
 
+    /// Stops the watch `wd`, which ends with an `IN_IGNORED` event for it.
+    pub fn remove(&self, wd: i32) {
+        // SAFETY: inotify_rm_watch takes plain integers; a watch already
+        // gone fails with EINVAL, which is fine.
+        unsafe { libc::inotify_rm_watch(self.0.as_raw_fd(), wd) };
+    }
+
     /// Waits up to `timeout` for events, and says whether there are any.
     pub fn ready(&self, timeout: Duration) -> Result<bool> {
         let mut poll = libc::pollfd {
@@ -78,10 +85,11 @@ impl Inotify {
         }
     }
 
-    /// Blocks until there are events, and returns them.
-    pub fn read(&mut self) -> Result<Vec<Event>> {
+    /// Blocks until there are events, and returns them. Takes `&self`, so
+    /// one thread can add watches while another reads.
+    pub fn read(&self) -> Result<Vec<Event>> {
         let mut buf = [0u8; 4096];
-        let len = self.0.read(&mut buf).context("could not read inotify")?;
+        let len = (&self.0).read(&mut buf).context("could not read inotify")?;
         let mut events = Vec::new();
         let mut at = 0;
         while at + HEAD <= len {
@@ -112,7 +120,7 @@ pub fn wait_for(
     wanted: impl Fn(&OsStr) -> bool,
     there: impl Fn() -> bool,
 ) -> Result<()> {
-    let mut inotify = Inotify::new()?;
+    let inotify = Inotify::new()?;
     inotify.watch(dir, libc::IN_CREATE | libc::IN_MOVED_TO)?;
     // It may have appeared between the caller's try and the watch.
     if there() {

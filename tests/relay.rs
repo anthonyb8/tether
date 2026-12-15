@@ -487,6 +487,8 @@ fn bench_prints_each_budget_with_its_measure_and_passes_an_idle_link() {
         "server cpu",
         "idle messages",
         "screenshot",
+        "mirror save",
+        "mirror use",
     ];
     assert_eq!(lines.len(), names.len(), "{report}");
     for (line, name) in lines.iter().zip(names) {
@@ -504,6 +506,12 @@ fn bench_prints_each_budget_with_its_measure_and_passes_an_idle_link() {
     assert!(lines[3].contains(" 0 B a minute"), "{report}");
     assert!(lines[4].contains("1 MB in "), "{report}");
     assert!(lines[4].contains("budget 1000.0 ms"), "{report}");
+    // No laptop has the mirror on, so there is no save to time, and the
+    // mirror's use is reported, not judged.
+    assert!(lines[5].contains("off on every laptop"), "{report}");
+    assert!(lines[5].ends_with(" -"), "{report}");
+    assert!(lines[6].contains("0.00% cpu, 0 B a minute"), "{report}");
+    assert!(lines[6].ends_with(" -"), "{report}");
     // It exits 0 exactly when every budget is met.
     assert_eq!(
         out.status.success(),

@@ -7,15 +7,18 @@
 //! user's, and is left alone and named in `tether mirror status`.
 //!
 //! When a tree's HEAD moves on the server, only its HEAD and index move
-//! here, never its files, which the server's working files will be mirrored
-//! over; a new tree is checked out once as it is added.
+//! here, never its files; a new tree is checked out once as it is added.
+//! The server's working files come apart, each saved file written whole
+//! into the tree and each removed one removed, only ever inside a tree
+//! tether made, and never while this laptop is in charge.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -24,7 +27,7 @@ use anyhow::{Context, Result, bail};
 use super::{Settings, branches, git, git_in, refs, remotes, run, run_with, socket_path};
 use crate::config;
 use crate::link::Link;
-use crate::protocol::{Ack, Have, Remote, Repo, Request, Tree, TreeState, TreeStatus};
+use crate::protocol::{Ack, Change, Have, Remote, Repo, Request, Tree, TreeState, TreeStatus};
 
 /// What a laptop with the mirror off says, and how to turn it on.
 const OFF: &str = "enabled is not set in ~/.config/tether/mirror.toml on this laptop";
@@ -139,6 +142,27 @@ impl Mirror {
                     .insert(repo.source.clone(), trees.clone());
                 Ack { trees, ..Ack::ok() }
             }
+            Err(err) => Ack::error(format!("{err:#}")),
+        }
+    }
+
+    /// Writes a batch of the server's saved files into its copy of `tree`,
+    /// a worktree of the copy of `source`.
+    pub fn files(&self, source: &str, tree: &str, changes: &[Change]) -> Ack {
+        if !self.on() {
+            return Ack::error(OFF_HERE);
+        }
+        if is_writer() {
+            return Ack::error(
+                "this laptop is in charge, so the server's files are not written here",
+            );
+        }
+        // Held as an update is, so a tree is never written while it is
+        // being added or removed.
+        let lock = self.lock(source);
+        let _held = lock.lock().unwrap();
+        match write_files(source, tree, changes) {
+            Ok(()) => Ack::ok(),
             Err(err) => Ack::error(format!("{err:#}")),
         }
     }
@@ -513,10 +537,7 @@ fn place(
     writer: bool,
 ) -> Result<(), Placed> {
     let path = Path::new(&tree.path);
-    let plain = path
-        .components()
-        .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
-    if !path.is_absolute() || !plain || !path.starts_with(home) || path == home {
+    if !in_home(path, home) {
         return Err(Placed::Refused(
             "not a plain path inside this laptop's home".into(),
         ));
@@ -630,4 +651,147 @@ fn add(dir: &Path, tree: &Tree) -> Result<()> {
     };
     run(&mut add)?;
     Ok(())
+}
+
+/// Whether `path` is absolute, inside `home` and not it, with no `..` or
+/// `.` that could lead out.
+fn in_home(path: &Path, home: &Path) -> bool {
+    let plain = path
+        .components()
+        .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
+    path.is_absolute() && plain && path.starts_with(home) && path != home
+}
+
+/// Applies `changes` to the tree at `tree`, when it is one tether made from
+/// the copy of `source`, trying each and failing with the first that failed.
+fn write_files(source: &str, tree: &str, changes: &[Change]) -> Result<()> {
+    let root = Path::new(tree);
+    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+    if !in_home(root, &home) {
+        bail!("{tree} is not a plain path inside this laptop's home");
+    }
+    match made_by(root)? {
+        Made::Copy(copy) if copy == repo_dir(source)? => {}
+        _ => bail!("{tree} is not a tree tether made here"),
+    }
+    let failed: Vec<String> = changes
+        .iter()
+        .filter_map(|change| change_file(root, change).err())
+        .map(|err| format!("{err:#}"))
+        .collect();
+    match failed.as_slice() {
+        [] => Ok(()),
+        [only] => bail!("{only}"),
+        [first, rest @ ..] => bail!("{first}, and {} more failed", rest.len()),
+    }
+}
+
+/// Applies one change inside `root`, never through a link, so nothing
+/// outside the tree is written or removed.
+fn change_file(root: &Path, change: &Change) -> Result<()> {
+    let (Change::File { path, .. } | Change::Link { path, .. } | Change::Removed { path }) = change;
+    let rel = Path::new(path);
+    // Never the tree's `.git`, which ties it to tether's copy, nor a
+    // repository's inside it, in any case, since a case-insensitive disk
+    // takes `.GIT` for `.git`.
+    let plain = rel
+        .components()
+        .all(|part| matches!(part, Component::Normal(name) if !name.eq_ignore_ascii_case(".git")));
+    let Some(parent) = rel.parent().filter(|_| plain && !path.is_empty()) else {
+        bail!("{path:?} is not a plain path inside the tree");
+    };
+    let target = root.join(rel);
+    match change {
+        Change::Removed { .. } => {
+            if !folders(root, parent, false)? {
+                return Ok(());
+            }
+            match fs::symlink_metadata(&target) {
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+                // Only files are removed; a folder goes once it is empty.
+                Ok(meta) if meta.is_dir() => return Ok(()),
+                Ok(_) => fs::remove_file(&target)
+                    .with_context(|| format!("could not remove {}", target.display()))?,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("could not look at {}", target.display()));
+                }
+            }
+            // Empty folders are not mirrored.
+            let mut dir = target.parent();
+            while let Some(folder) = dir.filter(|folder| *folder != root) {
+                if fs::remove_dir(folder).is_err() {
+                    break;
+                }
+                dir = folder.parent();
+            }
+            Ok(())
+        }
+        Change::File { data, exec, .. } => {
+            folders(root, parent, true)?;
+            replace(&target, |temp| {
+                let mut file = fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .mode(if *exec { 0o777 } else { 0o666 })
+                    .open(temp)?;
+                let mut decoder = ruzstd::decoding::StreamingDecoder::new(data.0.as_slice())
+                    .map_err(|err| io::Error::other(err.to_string()))?;
+                io::copy(&mut decoder, &mut file)?;
+                Ok(())
+            })
+        }
+        Change::Link { target: to, .. } => {
+            folders(root, parent, true)?;
+            replace(&target, |temp| std::os::unix::fs::symlink(to, temp))
+        }
+    }
+}
+
+/// Whether each folder on the way to `rel` in `root` is a folder, not a
+/// link, making those missing when `make` is set; failing on a file in the
+/// way only then.
+fn folders(root: &Path, rel: &Path, make: bool) -> Result<bool> {
+    let mut dir = root.to_path_buf();
+    for part in rel.components() {
+        dir.push(part);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(err) if err.kind() == ErrorKind::NotFound && make => match fs::create_dir(&dir) {
+                Err(err) if err.kind() != ErrorKind::AlreadyExists => {
+                    return Err(err).with_context(|| format!("could not create {}", dir.display()));
+                }
+                _ => {}
+            },
+            _ if make => bail!("{} is not a folder here", dir.display()),
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// Puts what `make` writes at a name of its own beside `target` in its
+/// place in one step, so `target` is never seen half written.
+fn replace(target: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let temp = target.with_file_name(format!(
+        ".tether-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_file(&temp);
+    let made = make(&temp)
+        .with_context(|| format!("could not write {}", target.display()))
+        .and_then(|()| {
+            // A folder the server replaced with a file, once it is empty.
+            if fs::symlink_metadata(target).is_ok_and(|meta| meta.is_dir()) {
+                let _ = fs::remove_dir(target);
+            }
+            fs::rename(&temp, target)
+                .with_context(|| format!("could not write {}", target.display()))
+        });
+    if made.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    made
 }

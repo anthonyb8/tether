@@ -499,6 +499,31 @@ pub mod wire {
             bundle: u64,
         },
         MirrorStatus,
+        MirrorFiles {
+            repo: String,
+            tree: String,
+            changes: Vec<Change>,
+        },
+        MirrorProbe {
+            path: String,
+            hash: [u8; 32],
+        },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Change {
+        File {
+            path: String,
+            data: Vec<u8>,
+            exec: bool,
+        },
+        Link {
+            path: String,
+            target: String,
+        },
+        Removed {
+            path: String,
+        },
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -555,6 +580,8 @@ pub mod wire {
         pub branch: Option<String>,
         pub oid: String,
         pub state: TreeState,
+        pub stale: bool,
+        pub skipped: Vec<String>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -596,6 +623,8 @@ pub mod wire {
         pub image: Option<Vec<u8>>,
         pub holding: Option<Vec<Have>>,
         pub trees: Vec<TreeStatus>,
+        pub mirror_cpu_us: Option<u64>,
+        pub mirror_bytes: Option<u64>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

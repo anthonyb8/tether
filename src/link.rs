@@ -143,14 +143,39 @@ pub struct Link {
     ready: Condvar,
     waiting: Mutex<HashMap<u64, Waiter>>,
     next_id: AtomicU64,
-    /// Frame bytes carried each way, leaving out `bench`'s own.
+    /// Frame bytes carried each way, leaving out `bench`'s own and the
+    /// mirror's.
     bytes: AtomicU64,
+    /// The mirror's frame bytes carried each way.
+    mirror_bytes: AtomicU64,
+}
+
+/// Which count a message's bytes go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Count {
+    /// `bench`'s own, which go to none, so they do not count as the
+    /// traffic they measure.
+    Bench,
+    Mirror,
+    Idle,
+}
+
+impl Count {
+    fn of(request: &Request) -> Count {
+        if request.is_bench() {
+            Count::Bench
+        } else if request.is_mirror() {
+            Count::Mirror
+        } else {
+            Count::Idle
+        }
+    }
 }
 
 /// A request this side started, waiting for its ack.
 struct Waiter {
     ack: Sender<Ack>,
-    counted: bool,
+    count: Count,
 }
 
 /// Frames waiting to be written, one queue per stream in priority order.
@@ -183,6 +208,7 @@ impl Link {
             waiting: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
+            mirror_bytes: AtomicU64::new(0),
         });
         let writing = Arc::clone(&link);
         thread::spawn(move || writing.write_frames(BufWriter::new(writer)));
@@ -192,16 +218,16 @@ impl Link {
     /// Sends a request to the other side and waits for its ack.
     pub fn request(&self, request: Request) -> Result<Ack, Failed> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let counted = !request.is_bench();
+        let count = Count::of(&request);
         let timeout = request.timeout();
         let stream = request.stream();
         let (tx, rx) = mpsc::channel();
         self.waiting
             .lock()
             .unwrap()
-            .insert(id, Waiter { ack: tx, counted });
+            .insert(id, Waiter { ack: tx, count });
         let ack = self
-            .send(stream, &Message::Request { id, request }, counted)
+            .send(stream, &Message::Request { id, request }, count)
             .and_then(|()| {
                 rx.recv_timeout(timeout).map_err(|err| match err {
                     RecvTimeoutError::Timeout => Failed::NoAnswer,
@@ -212,9 +238,15 @@ impl Link {
         ack
     }
 
-    /// Frame bytes carried each way so far, leaving out `bench`'s own.
+    /// Frame bytes carried each way so far, leaving out `bench`'s own and
+    /// the mirror's.
     pub fn bytes(&self) -> u64 {
         self.bytes.load(Ordering::SeqCst)
+    }
+
+    /// The mirror's frame bytes carried each way so far.
+    pub fn mirror_bytes(&self) -> u64 {
+        self.mirror_bytes.load(Ordering::SeqCst)
     }
 
     /// Reads frames until the other side goes away, passing acks to the
@@ -265,7 +297,7 @@ impl Link {
             }
             match decoded {
                 Ok(message) => self.receive(message, bytes, &handle),
-                Err(_) => self.count(true, bytes),
+                Err(_) => self.count(Count::Idle, bytes),
             }
         }
         self.close();
@@ -280,27 +312,30 @@ impl Link {
         match message {
             Message::Ack { id, ack } => {
                 let waiter = self.waiting.lock().unwrap().remove(&id);
-                self.count(waiter.as_ref().is_none_or(|waiter| waiter.counted), bytes);
+                self.count(
+                    waiter.as_ref().map_or(Count::Idle, |waiter| waiter.count),
+                    bytes,
+                );
                 if let Some(waiter) = waiter {
                     let _ = waiter.ack.send(ack);
                 }
             }
             Message::Request { id, request } => {
-                let counted = !request.is_bench();
+                let count = Count::of(&request);
                 let stream = request.stream();
-                self.count(counted, bytes);
+                self.count(count, bytes);
                 let link = Arc::clone(self);
                 let handle = Arc::clone(handle);
                 thread::spawn(move || {
                     let ack = handle(request);
-                    let _ = link.send(stream, &Message::Ack { id, ack }, counted);
+                    let _ = link.send(stream, &Message::Ack { id, ack }, count);
                 });
             }
         }
     }
 
     /// Queues a message on `stream`, split into chunks when it is long.
-    fn send(&self, stream: Stream, message: &Message, counted: bool) -> Result<(), Failed> {
+    fn send(&self, stream: Stream, message: &Message, count: Count) -> Result<(), Failed> {
         // Encoding into memory fails only on types postcard cannot encode,
         // which Message is not.
         let payload = postcard::to_allocvec(message).expect("a message always encodes");
@@ -313,7 +348,7 @@ impl Link {
         if !outbox.open {
             return Err(Failed::Closed);
         }
-        self.count(counted, (payload.len() + HEADER * chunks.len()) as u64);
+        self.count(count, (payload.len() + HEADER * chunks.len()) as u64);
         let last = chunks.len() - 1;
         for (i, chunk) in chunks.into_iter().enumerate() {
             outbox.queues[stream as usize].push_back(Frame {
@@ -374,9 +409,15 @@ impl Link {
         self.waiting.lock().unwrap().clear();
     }
 
-    fn count(&self, counted: bool, bytes: u64) {
-        if counted {
-            self.bytes.fetch_add(bytes, Ordering::SeqCst);
+    fn count(&self, count: Count, bytes: u64) {
+        match count {
+            Count::Bench => {}
+            Count::Mirror => {
+                self.mirror_bytes.fetch_add(bytes, Ordering::SeqCst);
+            }
+            Count::Idle => {
+                self.bytes.fetch_add(bytes, Ordering::SeqCst);
+            }
         }
     }
 
@@ -485,7 +526,7 @@ mod tests {
             id: 1_000,
             request: Request::Notify { text: text.clone() },
         };
-        server.send(Stream::Bulk, &large, true).unwrap();
+        server.send(Stream::Bulk, &large, Count::Idle).unwrap();
         // Well under way, and far from done.
         thread::sleep(Duration::from_millis(100));
 

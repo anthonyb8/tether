@@ -15,6 +15,7 @@ pub fn handle(
     clipboard: &Clipboard,
     mirror: &Mirror,
 ) -> Ack {
+    let _charge = request.is_mirror().then(bench::Charge::start);
     match request {
         Request::Open { url } => match check_url(&url) {
             Ok(()) => match browser::launch(settings, Some(&url)) {
@@ -30,7 +31,8 @@ pub fn handle(
         Request::Status => Ack::error("status is answered by the hub"),
         Request::Ping => Ack::ok(),
         Request::Usage => Ack {
-            laptop_cpu_us: bench::cpu_us(),
+            laptop_cpu_us: bench::idle_cpu_us(),
+            mirror_cpu_us: Some(bench::mirror_cpu_us()),
             ..Ack::ok()
         },
         Request::Clipboard { clip } => clipboard.receive(&clip),
@@ -44,7 +46,14 @@ pub fn handle(
         Request::MirrorHello { home } => mirror.hello(&home),
         Request::MirrorPiece { repo, offset, data } => mirror.piece(&repo, offset, &data.0),
         Request::Mirror { repo, bundle } => mirror.apply(&repo, bundle),
-        Request::MirrorStatus => Ack::error("the mirror's status is answered by the hub"),
+        Request::MirrorFiles {
+            repo,
+            tree,
+            changes,
+        } => mirror.files(&repo, &tree, &changes),
+        Request::MirrorStatus | Request::MirrorProbe { .. } => {
+            Ack::error("the mirror's status is answered by the hub")
+        }
     }
 }
 

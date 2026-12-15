@@ -13,14 +13,17 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::wire::{
-    self, Ack, Have, Message, Ref, Remote, Repo, Request, Tree, TreeState, TreeStatus, Upstream,
+    self, Ack, Change, Have, Message, Ref, Remote, Repo, Request, Tree, TreeState, TreeStatus,
+    Upstream,
 };
-use common::{Sandbox, stdout};
+use common::{Sandbox, copy_on_server, stdout};
 
 /// The largest message the link takes, `link::MAX_MESSAGE`.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
@@ -143,10 +146,39 @@ struct Laptop {
     from_relay: Receiver<(u64, Request)>,
     /// Trees this laptop says it left alone, as a folder it did not make.
     refused: Vec<PathBuf>,
+    /// The bytes it has read from the link so far.
+    read: Arc<AtomicU64>,
+}
+
+/// The relay's stdout, read at most `per_ms` bytes a millisecond when set,
+/// as over a slow network, counting what it reads.
+struct Link {
+    out: BufReader<std::process::ChildStdout>,
+    per_ms: Option<usize>,
+    read: Arc<AtomicU64>,
+}
+
+impl Read for Link {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = match self.per_ms {
+            Some(per_ms) => {
+                thread::sleep(Duration::from_millis(1));
+                buf.len().min(per_ms)
+            }
+            None => buf.len(),
+        };
+        let n = self.out.read(&mut buf[..n])?;
+        self.read.fetch_add(n as u64, Ordering::SeqCst);
+        Ok(n)
+    }
 }
 
 impl Laptop {
     fn start(sandbox: &Sandbox) -> Laptop {
+        Laptop::start_reading(sandbox, None)
+    }
+
+    fn start_reading(sandbox: &Sandbox, per_ms: Option<usize>) -> Laptop {
         let mut relay = sandbox
             .tether(&["relay", "--from", "mac"])
             .stdin(Stdio::piped())
@@ -158,9 +190,15 @@ impl Laptop {
         wire::expect_hello(&mut stdout);
         writeln!(to_relay, "{}", wire::HELLO).unwrap();
         let (requests, from_relay) = mpsc::channel();
+        let read = Arc::new(AtomicU64::new(0));
+        let mut link = Link {
+            out: stdout,
+            per_ms,
+            read: Arc::clone(&read),
+        };
         thread::spawn(move || {
             let mut reader = wire::Reader::default();
-            while let Some(message) = reader.read(&mut stdout) {
+            while let Some(message) = reader.read(&mut link) {
                 if let Message::Request { id, request } = message {
                     let _ = requests.send((id, request));
                 }
@@ -171,6 +209,7 @@ impl Laptop {
             to_relay,
             from_relay,
             refused: Vec::new(),
+            read,
         }
     }
 
@@ -260,6 +299,8 @@ impl Laptop {
                 } else {
                     TreeState::InStep
                 },
+                stale: false,
+                skipped: Vec::new(),
             })
             .collect();
         self.ack(
@@ -565,6 +606,469 @@ fn a_first_copy_larger_than_a_message_crosses_in_pieces() {
     );
 }
 
+/// zstd-compressed bytes, as a saved file crosses.
+fn unpack(data: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    ruzstd::decoding::StreamingDecoder::new(data)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    bytes
+}
+
+fn pack(bytes: &[u8]) -> Vec<u8> {
+    ruzstd::encoding::compress_to_vec(bytes, ruzstd::encoding::CompressionLevel::Fastest)
+}
+
+/// A file's path in a change.
+fn changed(change: &Change) -> &str {
+    match change {
+        Change::File { path, .. } | Change::Link { path, .. } | Change::Removed { path } => path,
+    }
+}
+
+impl Laptop {
+    /// Reads the next batch of saved files, for the tree at `tree`, and
+    /// takes it.
+    fn files(&mut self, tree: &Path, within: Duration) -> Vec<Change> {
+        match self.next(within) {
+            (
+                id,
+                Request::MirrorFiles {
+                    tree: at, changes, ..
+                },
+            ) => {
+                assert_eq!(Path::new(&at), tree);
+                self.ack(id, Ack::default());
+                changes
+            }
+            (_, other) => panic!("expected a batch of files, got {other:?}"),
+        }
+    }
+
+    /// Takes batches of files until one changes `path`, and returns that
+    /// change.
+    fn file(&mut self, tree: &Path, path: &str, within: Duration) -> Change {
+        let deadline = Instant::now() + within;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let changes = self.files(tree, left);
+            if let Some(change) = changes.into_iter().rev().find(|c| changed(c) == path) {
+                return change;
+            }
+        }
+    }
+
+    /// Whether nothing reaches the laptop for a while.
+    fn hears_nothing(&self, within: Duration) -> bool {
+        self.from_relay.recv_timeout(within).is_err()
+    }
+}
+
+/// A server with a tree whose repository ignores `node_modules/`, its copy
+/// in place on a fake laptop with the mirror on.
+fn server_with_a_mirrored_tree(test: &str) -> (Sandbox, PathBuf, Laptop) {
+    let sandbox = server(test);
+    let src = repo(&sandbox);
+    fs::write(src.join(".gitignore"), "node_modules/\n").unwrap();
+    git(&sandbox, &src, &["add", ".gitignore"]);
+    git(&sandbox, &src, &["commit", "-q", "-m", "ignore"]);
+    let one = tree(&sandbox, "1");
+    add_tree(&sandbox, &src, &one, Some("feature"));
+    let copy = bare(&sandbox);
+    let mut laptop = Laptop::start(&sandbox);
+    laptop.hello(&sandbox, Some(Vec::new()));
+    laptop.update(&sandbox, &copy, Duration::from_secs(5));
+    (sandbox, one, laptop)
+}
+
+#[test]
+fn a_file_saved_in_a_tree_reaches_the_laptop_within_2_s_and_one_removed_goes_too() {
+    let (_sandbox, one, mut laptop) = server_with_a_mirrored_tree("mirror-files");
+
+    // A tracked file, edited.
+    let saved = Instant::now();
+    fs::write(one.join("README"), "edited\n").unwrap();
+    let change = laptop.file(&one, "README", Duration::from_secs(2));
+    assert!(
+        saved.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        saved.elapsed()
+    );
+    let Change::File { data, exec, .. } = change else {
+        panic!("{change:?}");
+    };
+    assert_eq!(unpack(&data), b"edited\n");
+    assert!(!exec);
+
+    // A new file in a new folder, then removed, folder and all.
+    fs::create_dir_all(one.join("src/deep")).unwrap();
+    fs::write(one.join("src/deep/new.rs"), "fn main() {}\n").unwrap();
+    let change = laptop.file(&one, "src/deep/new.rs", Duration::from_secs(2));
+    assert!(matches!(change, Change::File { .. }), "{change:?}");
+    fs::remove_dir_all(one.join("src")).unwrap();
+    let change = laptop.file(&one, "src/deep/new.rs", Duration::from_secs(2));
+    assert_eq!(
+        change,
+        Change::Removed {
+            path: "src/deep/new.rs".into()
+        }
+    );
+
+    // Made executable, then a link.
+    let script = one.join("run.sh");
+    fs::write(&script, "#!/bin/sh\n").unwrap();
+    laptop.file(&one, "run.sh", Duration::from_secs(2));
+    fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let change = laptop.file(&one, "run.sh", Duration::from_secs(2));
+    assert!(
+        matches!(change, Change::File { exec: true, .. }),
+        "{change:?}"
+    );
+    std::os::unix::fs::symlink("run.sh", one.join("go")).unwrap();
+    let change = laptop.file(&one, "go", Duration::from_secs(2));
+    assert_eq!(
+        change,
+        Change::Link {
+            path: "go".into(),
+            target: "run.sh".into()
+        }
+    );
+
+    // A rename is the old path removed and the new one saved.
+    fs::rename(&script, one.join("start.sh")).unwrap();
+    let mut changes = Vec::new();
+    while !changes.iter().any(|c| changed(c) == "start.sh") {
+        changes.extend(laptop.files(&one, Duration::from_secs(2)));
+    }
+    assert!(
+        changes.contains(&Change::Removed {
+            path: "run.sh".into()
+        }),
+        "{changes:?}"
+    );
+
+    // Saved again unchanged, so not sent again.
+    fs::write(one.join("README"), "edited\n").unwrap();
+    assert!(laptop.hears_nothing(Duration::from_secs(1)));
+
+    // What git ignores never crosses, nor do its folders' files later.
+    fs::create_dir_all(one.join("node_modules/pkg")).unwrap();
+    fs::write(one.join("node_modules/pkg/index.js"), "x\n").unwrap();
+    thread::sleep(Duration::from_millis(300));
+    fs::write(one.join("node_modules/pkg/index.js"), "y\n").unwrap();
+    assert!(laptop.hears_nothing(Duration::from_secs(1)));
+}
+
+#[test]
+fn a_burst_of_saves_goes_in_a_batch_or_two_with_each_files_last_bytes() {
+    let (_sandbox, one, mut laptop) = server_with_a_mirrored_tree("mirror-burst");
+    let started = Instant::now();
+    // Saved while the laptop takes each batch as it comes, so only the
+    // wait for the saves to go quiet keeps them together.
+    let saving = {
+        let one = one.clone();
+        thread::spawn(move || {
+            for round in 0..20 {
+                for n in 0..10 {
+                    fs::write(one.join(format!("f{n}")), format!("{round}\n")).unwrap();
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        })
+    };
+    let mut last = std::collections::BTreeMap::new();
+    let mut batches = 0;
+    while last.len() < 10 || last.values().any(|bytes| bytes != b"19\n") {
+        for change in laptop.files(&one, Duration::from_secs(2)) {
+            if let Change::File { path, data, .. } = change {
+                last.insert(path, unpack(&data));
+            }
+        }
+        batches += 1;
+    }
+    saving.join().unwrap();
+    assert!(batches <= 2, "{batches} batches");
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn a_file_too_large_or_a_gitignore_change_is_named_in_mirror_status() {
+    let (sandbox, one, mut laptop) = server_with_a_mirrored_tree("mirror-large");
+    // Random, so it cannot compress under the cap.
+    let mut noise = Vec::new();
+    fs::File::open("/dev/urandom")
+        .unwrap()
+        .take(33 * 1024 * 1024)
+        .read_to_end(&mut noise)
+        .unwrap();
+    fs::write(one.join("big.bin"), &noise).unwrap();
+    fs::write(one.join("small"), "small\n").unwrap();
+    // The small file goes first, not held up behind the large one.
+    let change = laptop.file(&one, "small", Duration::from_secs(2));
+    assert!(matches!(change, Change::File { .. }), "{change:?}");
+    // Compressing 33 MiB takes a debug build a while.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut status = String::new();
+    while !status.contains("    not sent, over 32 MiB compressed: big.bin\n") {
+        assert!(Instant::now() < deadline, "{status}");
+        thread::sleep(Duration::from_millis(200));
+        status = stdout(&sandbox.run(&["mirror", "status"]));
+    }
+    assert!(laptop.hears_nothing(Duration::from_millis(500)));
+    assert!(!status.contains("may be missing"), "{status}");
+
+    // A folder git ignored until now may hold files the laptop lacks.
+    fs::write(one.join(".gitignore"), "").unwrap();
+    laptop.file(&one, ".gitignore", Duration::from_secs(2));
+    let status = stdout(&sandbox.run(&["mirror", "status"]));
+    assert!(
+        status.contains(
+            ", in step; some files saved on the server may be missing from the laptop until a catch-up"
+        ),
+        "{status}"
+    );
+}
+
+#[test]
+fn text_copied_on_the_server_overtakes_a_large_file_crossing_to_the_laptop() {
+    let sandbox = server("mirror-overtake");
+    // Installed where the sandbox's PATH finds it, so the relay adds the
+    // clipboard's stand-ins beside it.
+    sandbox.install_tether();
+    let src = repo(&sandbox);
+    let one = tree(&sandbox, "1");
+    add_tree(&sandbox, &src, &one, Some("feature"));
+    let copy = bare(&sandbox);
+    // 4 MB a second, so a few MB take a while to cross.
+    let mut laptop = Laptop::start_reading(&sandbox, Some(4 * 1024));
+    laptop.hello(&sandbox, Some(Vec::new()));
+    laptop.update(&sandbox, &copy, Duration::from_secs(30));
+
+    let mut noise = Vec::new();
+    fs::File::open("/dev/urandom")
+        .unwrap()
+        .take(6 * 1024 * 1024)
+        .read_to_end(&mut noise)
+        .unwrap();
+    let before = laptop.read.load(Ordering::SeqCst);
+    fs::write(one.join("large.bin"), &noise).unwrap();
+    // Well under way, and far from done.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while laptop.read.load(Ordering::SeqCst) < before + 1024 * 1024 {
+        assert!(Instant::now() < deadline, "the file never started crossing");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let copied = Instant::now();
+    copy_on_server(&sandbox, None, b"pasted at once");
+    let (id, request) = laptop.next(Duration::from_secs(5));
+    let took = copied.elapsed();
+    let Request::Clipboard { clip } = request else {
+        panic!("expected the copy before the file, got {request:?}");
+    };
+    assert_eq!(clip.data, b"pasted at once");
+    assert!(took < Duration::from_millis(500), "took {took:?}");
+    laptop.ack(id, Ack::default());
+    let change = laptop.file(&one, "large.bin", Duration::from_secs(10));
+    let Change::File { data, .. } = change else {
+        panic!("{change:?}");
+    };
+    assert_eq!(unpack(&data), noise);
+}
+
+#[test]
+fn bench_times_a_save_until_a_laptop_with_the_mirror_on_takes_it() {
+    let (sandbox, one, mut laptop) = server_with_a_mirrored_tree("mirror-bench");
+    let bench = {
+        let mut cmd = sandbox.tether(&["bench", "--window", "1"]);
+        thread::spawn(move || cmd.output().unwrap())
+    };
+    let mut probed = false;
+    // An agent at work in the idle window, which opens with the first
+    // usage asked, whose files cross then.
+    let mut agent = None;
+    while !bench.is_finished() {
+        let Ok((id, request)) = laptop.from_relay.recv_timeout(Duration::from_millis(100)) else {
+            continue;
+        };
+        let ack = match request {
+            Request::Usage => {
+                let one = one.clone();
+                agent.get_or_insert_with(|| {
+                    thread::spawn(move || {
+                        for n in 0..3 {
+                            fs::write(one.join("work"), format!("{n}\n")).unwrap();
+                            thread::sleep(Duration::from_millis(300));
+                        }
+                    })
+                });
+                Ack {
+                    laptop_cpu_us: Some(0),
+                    mirror_cpu_us: Some(0),
+                    ..Ack::default()
+                }
+            }
+            Request::Sample => {
+                let mut sample = vec![0; 1_000_000];
+                blake3::Hasher::new().finalize_xof().fill(&mut sample);
+                Ack {
+                    image: Some(sample),
+                    ..Ack::default()
+                }
+            }
+            // The probe's own tree, which the hub mirrors as it does one
+            // under the roots, in place here.
+            Request::Mirror { repo, .. } => Ack {
+                trees: repo
+                    .trees
+                    .iter()
+                    .map(|tree| TreeStatus {
+                        path: tree.path.clone(),
+                        branch: tree.branch.clone(),
+                        oid: tree.oid.clone(),
+                        state: TreeState::InStep,
+                        stale: false,
+                        skipped: Vec::new(),
+                    })
+                    .collect(),
+                ..Ack::default()
+            },
+            Request::MirrorFiles { tree, .. } => {
+                if Path::new(&tree) != one {
+                    assert!(
+                        Path::new(&tree).starts_with(sandbox.dir.join(".local/state/tether/probe")),
+                        "{tree}"
+                    );
+                    probed = true;
+                }
+                Ack::default()
+            }
+            _ => Ack::default(),
+        };
+        laptop.ack(id, ack);
+    }
+    agent.unwrap().join().unwrap();
+    let out = bench.join().unwrap();
+    let report = stdout(&out);
+    assert!(probed, "{report}");
+    let line = |name: &str| {
+        report
+            .lines()
+            .find(|line| line.starts_with(name))
+            .unwrap_or_else(|| panic!("no {name} line: {report}"))
+    };
+    let save = line("mirror save");
+    assert!(save.contains("a save in "), "{report}");
+    assert!(save.contains("budget 2000.0 ms"), "{report}");
+    assert!(save.ends_with(" ok"), "{report}");
+    // The agent's files count as the mirror's use, not as idle messages.
+    assert!(line("idle messages").contains(" 0 B a minute"), "{report}");
+    assert!(!line("mirror use").contains(" 0 B a minute"), "{report}");
+}
+
+#[test]
+fn a_file_saved_before_the_laptop_has_its_tree_in_place_goes_once_it_is() {
+    let sandbox = server("mirror-files-wait");
+    let src = repo(&sandbox);
+    let one = tree(&sandbox, "1");
+    add_tree(&sandbox, &src, &one, Some("feature"));
+    let copy = bare(&sandbox);
+    let mut laptop = Laptop::start(&sandbox);
+    laptop.hello(&sandbox, Some(Vec::new()));
+    // The tree is crossing, and not yet in place there.
+    let update = laptop.receive(Duration::from_secs(5));
+    fs::write(one.join("early"), "early\n").unwrap();
+    assert!(laptop.hears_nothing(Duration::from_secs(1)));
+    laptop.answer(&sandbox, &copy, &update);
+    let change = laptop.file(&one, "early", Duration::from_secs(2));
+    let Change::File { data, .. } = change else {
+        panic!("{change:?}");
+    };
+    assert_eq!(unpack(&data), b"early\n");
+}
+
+#[test]
+fn a_batch_the_laptop_could_not_write_marks_its_tree_in_mirror_status() {
+    let (sandbox, one, mut laptop) = server_with_a_mirrored_tree("mirror-files-failed");
+    fs::write(one.join("notes"), "notes\n").unwrap();
+    match laptop.next(Duration::from_secs(2)) {
+        (id, Request::MirrorFiles { .. }) => laptop.ack(
+            id,
+            Ack {
+                error: Some("the disk is full".into()),
+                ..Ack::default()
+            },
+        ),
+        (_, other) => panic!("expected a batch of files, got {other:?}"),
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut status = String::new();
+    while !status.contains("may be missing from the laptop") {
+        assert!(Instant::now() < deadline, "{status}");
+        thread::sleep(Duration::from_millis(100));
+        status = stdout(&sandbox.run(&["mirror", "status"]));
+    }
+}
+
+/// `n` paths, each `len` bytes, by number.
+fn long_names(n: usize, len: usize) -> impl Iterator<Item = String> {
+    (0..n).map(move |i| format!("{i:0len$}"))
+}
+
+#[test]
+fn files_whose_paths_or_link_targets_pass_a_message_cross_in_several_batches() {
+    let (sandbox, one, mut laptop) = server_with_a_mirrored_tree("mirror-files-batches");
+    // Each sent whole, and all of them together over the largest message
+    // the link takes, many times the largest batch.
+    let count = MAX_MESSAGE / 3_500 + 1_000;
+    let staging = sandbox.dir.join("staging");
+    let take_all = |laptop: &mut Laptop, want: &dyn Fn(&Change) -> bool| {
+        let mut seen = 0;
+        while seen < count {
+            let Ok((id, request)) = laptop.from_relay.recv_timeout(Duration::from_secs(15)) else {
+                let status = stdout(&sandbox.run(&["mirror", "status"]));
+                panic!("{seen} of {count} crossed:\n{status}");
+            };
+            let Request::MirrorFiles { changes, .. } = request else {
+                panic!("expected a batch of files, got {request:?}");
+            };
+            laptop.ack(id, Ack::default());
+            seen += changes.iter().filter(|change| want(change)).count();
+        }
+        assert_eq!(seen, count);
+    };
+
+    // Links with long targets, short paths, moved in at once.
+    let links = staging.join("links");
+    fs::create_dir_all(&links).unwrap();
+    for (i, target) in long_names(count, 3_500).enumerate() {
+        std::os::unix::fs::symlink(target, links.join(i.to_string())).unwrap();
+    }
+    fs::rename(&links, one.join("links")).unwrap();
+    take_all(
+        &mut laptop,
+        &|change| matches!(change, Change::Link { target, .. } if target.len() == 3_500),
+    );
+
+    // Files at long paths, moved in, then out again, so each is removed.
+    let folder = (0..13).map(|n| format!("{n:0250}")).collect::<PathBuf>();
+    let deep = staging.join("deep");
+    fs::create_dir_all(deep.join(&folder)).unwrap();
+    for name in long_names(count, 250) {
+        fs::write(deep.join(&folder).join(name), "").unwrap();
+    }
+    fs::rename(&deep, one.join("deep")).unwrap();
+    take_all(&mut laptop, &|change| matches!(change, Change::File { .. }));
+    fs::rename(one.join("deep"), &deep).unwrap();
+    take_all(
+        &mut laptop,
+        &|change| matches!(change, Change::Removed { path } if path.len() > 3_500),
+    );
+
+    let status = stdout(&sandbox.run(&["mirror", "status"]));
+    assert!(!status.contains("may be missing"), "{status}");
+}
+
 /// A `tether connect` whose stand-in ssh passes what the test writes to
 /// `to` on to it, and what it sends to `from`, both named pipes.
 struct Connect {
@@ -805,6 +1309,8 @@ fn a_laptop_puts_each_tree_at_its_path_then_moves_only_its_head_and_index() {
         branch: Some("main".into()),
         oid: head.clone(),
         state: TreeState::Behind(2),
+        stale: false,
+        skipped: Vec::new(),
     }];
     let frame = wire::frame(&Message::Ack {
         id,
@@ -972,4 +1478,132 @@ fn a_laptop_with_the_mirror_off_or_another_home_writes_nothing() {
         "{ack:?}"
     );
     refused(&mut connect);
+}
+
+#[test]
+fn a_laptop_writes_each_saved_file_into_its_tree_and_nothing_outside_it() {
+    let (sandbox, src, mut connect) = laptop("mirror-laptop-files");
+    let one = tree(&sandbox, "1");
+    let head = head(&sandbox, &src);
+    let repo = sent(&src, &head, vec![at(&one, Some("main"), &head)]);
+    let ack = connect.mirror(&sandbox, &src, &repo, &["main"]);
+    assert_eq!(ack.error, None, "{ack:?}");
+    let files = |connect: &mut Connect, changes: Vec<Change>| {
+        connect.request(Request::MirrorFiles {
+            repo: repo.source.clone(),
+            tree: one.to_str().unwrap().into(),
+            changes,
+        })
+    };
+
+    let ack = files(
+        &mut connect,
+        vec![
+            Change::File {
+                path: "README".into(),
+                data: pack(b"edited\n"),
+                exec: false,
+            },
+            Change::File {
+                path: "src/deep/run.sh".into(),
+                data: pack(b"#!/bin/sh\n"),
+                exec: true,
+            },
+            Change::Link {
+                path: "go".into(),
+                target: "src/deep/run.sh".into(),
+            },
+        ],
+    );
+    assert_eq!(ack.error, None, "{ack:?}");
+    assert_eq!(fs::read_to_string(one.join("README")).unwrap(), "edited\n");
+    let mode = fs::metadata(one.join("src/deep/run.sh"))
+        .unwrap()
+        .permissions();
+    assert_ne!(
+        std::os::unix::fs::PermissionsExt::mode(&mode) & 0o100,
+        0,
+        "not executable"
+    );
+    assert_eq!(
+        fs::read_link(one.join("go")).unwrap(),
+        Path::new("src/deep/run.sh")
+    );
+    // Written whole and moved into place, leaving nothing beside it.
+    let names: Vec<String> = fs::read_dir(&one)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with(".tether"))
+        .collect();
+    assert!(names.is_empty(), "{names:?}");
+
+    // Removed, with the folders it leaves empty.
+    let ack = files(
+        &mut connect,
+        vec![Change::Removed {
+            path: "src/deep/run.sh".into(),
+        }],
+    );
+    assert_eq!(ack.error, None, "{ack:?}");
+    assert!(!one.join("src").exists());
+
+    // Nothing outside the tree, nor its `.git`, by any path or link, nor
+    // `.git` in another case, which a case-insensitive disk takes for it.
+    let outside = sandbox.dir.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("victim"), "mine\n").unwrap();
+    std::os::unix::fs::symlink(&outside, one.join("escape")).unwrap();
+    let git_file = fs::read_to_string(one.join(".git")).unwrap();
+    for path in [
+        "../outside/victim",
+        "escape/victim",
+        ".git",
+        "a/.git/config",
+        ".GIT",
+        "a/.Git/config",
+        "",
+    ] {
+        let ack = files(
+            &mut connect,
+            vec![Change::File {
+                path: path.into(),
+                data: pack(b"theirs\n"),
+                exec: false,
+            }],
+        );
+        assert!(ack.error.is_some(), "{path:?}: {ack:?}");
+        // A removal there is refused, or finds nothing in the tree to remove.
+        files(&mut connect, vec![Change::Removed { path: path.into() }]);
+    }
+    assert_eq!(
+        fs::read_to_string(outside.join("victim")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(fs::read_to_string(one.join(".git")).unwrap(), git_file);
+
+    // A tree tether did not make, and a laptop in charge.
+    let theirs = tree(&sandbox, "9");
+    fs::create_dir_all(&theirs).unwrap();
+    let ack = connect.request(Request::MirrorFiles {
+        repo: repo.source.clone(),
+        tree: theirs.to_str().unwrap().into(),
+        changes: vec![Change::File {
+            path: "notes".into(),
+            data: pack(b"theirs\n"),
+            exec: false,
+        }],
+    });
+    assert!(ack.error.is_some(), "{ack:?}");
+    assert!(!theirs.join("notes").exists());
+    fs::write(sandbox.dir.join(".local/state/tether/mirror/writer"), "").unwrap();
+    let ack = files(
+        &mut connect,
+        vec![Change::File {
+            path: "README".into(),
+            data: pack(b"server\n"),
+            exec: false,
+        }],
+    );
+    assert!(ack.error.is_some(), "{ack:?}");
+    assert_eq!(fs::read_to_string(one.join("README")).unwrap(), "edited\n");
 }

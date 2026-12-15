@@ -71,6 +71,20 @@ pub enum Request {
     /// How far behind each mirrored tree is, answered by the hub, for
     /// `tether mirror status` on either machine.
     MirrorStatus,
+    /// Files saved or removed in the tree at `tree` on the server, a
+    /// worktree of the repository whose git directory is `repo`, which the
+    /// laptop makes its copy of the tree match. A burst of saves goes as
+    /// one, and a large one in several, each far under
+    /// [`crate::link::MAX_MESSAGE`].
+    MirrorFiles {
+        repo: String,
+        tree: String,
+        changes: Vec<Change>,
+    },
+    /// Answered by the hub once a laptop with the mirror on holds the file
+    /// at `path` with the BLAKE3 `hash` of its bytes, or after
+    /// [`Request::timeout`], so `bench` can time a save reaching a laptop.
+    MirrorProbe { path: String, hash: Hash },
 }
 
 /// A BLAKE3 hash, which names an image's bytes wherever they are kept.
@@ -107,6 +121,10 @@ impl Request {
             Request::Mirror { .. } => Duration::from_secs(600),
             // Counts the commits each tree is behind, with git.
             Request::MirrorStatus => Duration::from_secs(10),
+            // Up to a file's 32 MiB, at a slow link's 1 MB/s.
+            Request::MirrorFiles { .. } => Duration::from_secs(120),
+            // A save's budget is 2 s; this long means it is not coming.
+            Request::MirrorProbe { .. } => Duration::from_secs(5),
         }
     }
 
@@ -120,7 +138,8 @@ impl Request {
             | Request::Sample
             | Request::MirrorHello { .. }
             | Request::MirrorPiece { .. }
-            | Request::Mirror { .. } => Stream::Bulk,
+            | Request::Mirror { .. }
+            | Request::MirrorFiles { .. } => Stream::Bulk,
             _ => Stream::Control,
         }
     }
@@ -131,6 +150,36 @@ impl Request {
     pub fn is_bench(&self) -> bool {
         matches!(self, Request::Ping | Request::Usage | Request::Sample)
     }
+
+    /// Whether it is the mirror's, whose bytes and CPU `bench` counts apart
+    /// from the idle link's, so an agent at work does not fail that budget.
+    pub fn is_mirror(&self) -> bool {
+        matches!(
+            self,
+            Request::MirrorHello { .. }
+                | Request::MirrorPiece { .. }
+                | Request::Mirror { .. }
+                | Request::MirrorStatus
+                | Request::MirrorFiles { .. }
+                | Request::MirrorProbe { .. }
+        )
+    }
+}
+
+/// One change to a file in a mirrored tree, by its path inside the tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Change {
+    /// A file's bytes, zstd-compressed, and whether it is executable, the
+    /// one mode bit git keeps.
+    File {
+        path: String,
+        data: Blob,
+        exec: bool,
+    },
+    /// A symbolic link, and what it points to.
+    Link { path: String, target: String },
+    /// A file or link no longer in the tree.
+    Removed { path: String },
 }
 
 /// An item copied on one machine, on its way to the others.
@@ -239,6 +288,12 @@ pub struct Ack {
     /// now has it; for a mirror status, every tree mirrored to the laptop
     /// named in `laptop`, and how far behind it is.
     pub trees: Vec<TreeStatus>,
+    /// For a usage request: the CPU time the mirror has used on both
+    /// machines, in microseconds, which `laptop_cpu_us` and `relay_cpu_us`
+    /// leave out, and the bytes it has carried each way, which `link_bytes`
+    /// leaves out.
+    pub mirror_cpu_us: Option<u64>,
+    pub mirror_bytes: Option<u64>,
 }
 
 /// A repository on the server, whole, as the mirror sends it.
@@ -314,6 +369,13 @@ pub struct TreeStatus {
     pub branch: Option<String>,
     pub oid: String,
     pub state: TreeState,
+    /// Whether files saved on the server may be missing from the laptop's
+    /// copy, as after inotify dropped events or a `.gitignore` changed, until
+    /// the next catch-up.
+    pub stale: bool,
+    /// Files left on the server as too large to send, by their paths in
+    /// the tree.
+    pub skipped: Vec<String>,
 }
 
 impl TreeStatus {
@@ -323,6 +385,8 @@ impl TreeStatus {
             branch: tree.branch.clone(),
             oid: tree.oid.clone(),
             state,
+            stale: false,
+            skipped: Vec::new(),
         }
     }
 }
