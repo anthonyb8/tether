@@ -40,13 +40,14 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use super::handback;
 use super::takeover::{self, Takeover};
 use super::{Settings, branches, git, git_in, refs, remotes, run, run_with, socket_path};
 use crate::config;
 use crate::link::Link;
 use crate::protocol::{
-    Ack, Change, Have, Holding, Kept, Length, Manifest, Outside, Remote, Repo, Request, Tree,
-    TreeState, TreeStatus, Writing,
+    Ack, Change, Handback, Have, Holding, Keep, Kept, Length, Manifest, Outside, Remote, Repo,
+    Request, Tree, TreeState, TreeStatus, Writing,
 };
 
 /// What a laptop with the mirror off says, and how to turn it on.
@@ -81,6 +82,8 @@ pub struct Mirror {
     /// Held while the times each tree last caught up, and the trees with a
     /// catch-up under way, are read and written.
     times: Mutex<()>,
+    /// Held while a handback is under way, so two never run at once.
+    handing_back: Mutex<()>,
 }
 
 impl Mirror {
@@ -93,6 +96,7 @@ impl Mirror {
             locks: Mutex::default(),
             link: Mutex::default(),
             times: Mutex::default(),
+            handing_back: Mutex::default(),
         });
         match listen() {
             Ok(Some(listener)) => {
@@ -354,7 +358,10 @@ impl Mirror {
         let ack = match serde_json::from_str::<Request>(&line) {
             Ok(Request::MirrorStatus) => self.report(),
             Ok(Request::MirrorWriting { .. }) => self.tell_hub(),
-            Ok(_) => Ack::error("tether connect answers only mirror status and takeover here"),
+            Ok(Request::MirrorHandback { keep }) => self.handback(keep),
+            Ok(_) => {
+                Ack::error("tether connect answers only mirror status, takeover and handback here")
+            }
             Err(err) => Ack::error(format!("bad request: {err}")),
         };
         let _ = writeln!(writer, "{}", serde_json::to_string(&ack).unwrap());
@@ -374,6 +381,27 @@ impl Mirror {
         match link.request(Request::MirrorWriting { writing }) {
             Ok(ack) => ack,
             Err(_) => Ack::error("the server did not answer"),
+        }
+    }
+
+    /// Hands every tree taken over here back to the server, over the link,
+    /// for `tether handback`; never two at once, and never without a link.
+    fn handback(&self, keep: Option<Keep>) -> Ack {
+        let Ok(_one) = self.handing_back.try_lock() else {
+            return Ack::error("a handback is already under way on this laptop");
+        };
+        let Some(link) = self.link.lock().unwrap().clone() else {
+            return Ack::error(handback::NOT_LINKED);
+        };
+        match handback::hand_back(&link, keep) {
+            Ok(handed) => Ack {
+                handback: Some(Box::new(Handback {
+                    compared: None,
+                    handed,
+                })),
+                ..Ack::ok()
+            },
+            Err(err) => Ack::error(format!("{err:#}")),
         }
     }
 
@@ -523,7 +551,7 @@ fn id(source: &str) -> String {
     crate::protocol::hex(&blake3::hash(source.as_bytes()).as_bytes()[..8])
 }
 
-fn repo_dir(source: &str) -> Result<PathBuf> {
+pub(super) fn repo_dir(source: &str) -> Result<PathBuf> {
     Ok(repos_dir()?.join(format!("{}.git", id(source))))
 }
 
@@ -571,14 +599,19 @@ fn turn(taken: impl FnOnce(&Takeover) -> bool) -> Result<fs::File, String> {
 }
 
 fn spool(source: &str, offset: u64, data: &[u8]) -> Result<()> {
-    let path = spool_path(source)?;
+    write_piece(&spool_path(source)?, offset, data)
+}
+
+/// Writes a piece of a bundle at `offset` into the spool at `path`; the
+/// first starts it afresh. The hub spools a laptop's handback with it too.
+pub(super) fn write_piece(path: &Path, offset: u64, data: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
     }
     let mut file = if offset == 0 {
-        fs::File::create(&path)
+        fs::File::create(path)
     } else {
-        fs::File::options().append(true).open(&path)
+        fs::File::options().append(true).open(path)
     }
     .with_context(|| format!("could not open {}", path.display()))?;
     let len = file.metadata()?.len();
@@ -923,7 +956,7 @@ fn add(dir: &Path, tree: &Tree) -> Result<()> {
 
 /// Whether `path` is absolute, inside `home` and not it, with no `..` or
 /// `.` that could lead out.
-fn in_home(path: &Path, home: &Path) -> bool {
+pub(super) fn in_home(path: &Path, home: &Path) -> bool {
     let plain = path
         .components()
         .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
@@ -932,7 +965,7 @@ fn in_home(path: &Path, home: &Path) -> bool {
 
 /// Fails unless the tree at `tree` is one tether made here from the copy
 /// of `source`, inside this home.
-fn ours(source: &str, tree: &str) -> Result<()> {
+pub(super) fn ours(source: &str, tree: &str) -> Result<()> {
     let root = Path::new(tree);
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
     if !in_home(root, &home) {
@@ -996,6 +1029,16 @@ fn manifest(source: &str, tree: &str) -> Result<Manifest> {
 /// hash a catch-up compares, or with `whole`, the hash of all of it; `None`
 /// when there is no such folder.
 pub(super) fn kept(folder: &Path, whole: bool) -> Result<Option<Vec<Kept>>> {
+    kept_where(folder, whole, &|_, _| true)
+}
+
+/// [`kept`], of only the files `wanted` picks by their path in `folder`
+/// and their metadata.
+pub(super) fn kept_where(
+    folder: &Path,
+    whole: bool,
+    wanted: &dyn Fn(&str, &fs::Metadata) -> bool,
+) -> Result<Option<Vec<Kept>>> {
     let mut files = Vec::new();
     let mut dirs = vec![PathBuf::new()];
     while let Some(dir) = dirs.pop() {
@@ -1022,6 +1065,9 @@ pub(super) fn kept(folder: &Path, whole: bool) -> Result<Option<Vec<Kept>>> {
             let (Some(path), Ok(meta)) = (rel.to_str(), entry.metadata()) else {
                 continue;
             };
+            if !wanted(path, &meta) {
+                continue;
+            }
             let len = meta.len();
             let compared = if whole {
                 len
@@ -1119,7 +1165,13 @@ fn gone(source: &str) -> Result<()> {
 /// the copy of `source`, trying each and failing with the first that failed.
 fn write_files(source: &str, tree: &str, changes: &[Change]) -> Result<()> {
     ours(source, tree)?;
-    let root = Path::new(tree);
+    change_files(Path::new(tree), changes)
+}
+
+/// Applies `changes` inside the tree at `root`, never outside it nor in a
+/// `.git`, trying each and failing with the first that failed. The hub
+/// applies a laptop's handback with it too.
+pub(super) fn change_files(root: &Path, changes: &[Change]) -> Result<()> {
     let failed: Vec<String> = changes
         .iter()
         .filter_map(|change| change_file(root, change).err())
@@ -1134,10 +1186,7 @@ fn write_files(source: &str, tree: &str, changes: &[Change]) -> Result<()> {
 
 /// Writes `changes` into `folder`, when it is the folder one of this
 /// laptop's own templates names for the tree at `tree`, and that tree is
-/// one tether made here from the copy of `source`; the folder is made only
-/// for a change that writes, and goes once its removals leave it empty.
-/// Returns each append that found its file at another length, and fails
-/// with the first change that failed, having tried each.
+/// one tether made here from the copy of `source`.
 fn write_folder(source: &str, tree: &str, folder: &str, changes: &[Change]) -> Result<Vec<Length>> {
     let root = Path::new(folder);
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
@@ -1159,6 +1208,16 @@ fn write_folder(source: &str, tree: &str, folder: &str, changes: &[Change]) -> R
         Made::Copy(copy) if copy == repo_dir(source)? => {}
         _ => bail!("{tree} is not a tree tether made here"),
     }
+    change_folder(root, changes)
+}
+
+/// Writes `changes` into the folder at `root`, never outside it; the folder
+/// is made only for a change that writes, and goes once its removals leave
+/// it empty. Returns each append that found its file at another length,
+/// and fails with the first change that failed, having tried each. The hub
+/// applies a laptop's handback with it too.
+pub(super) fn change_folder(root: &Path, changes: &[Change]) -> Result<Vec<Length>> {
+    let folder = root.display();
     let writes = changes.iter().any(|change| match change {
         Change::File { .. } | Change::Link { .. } => true,
         Change::Append { offset, .. } => *offset == 0,
@@ -1262,7 +1321,7 @@ fn append(root: &Path, path: &str, offset: u64, data: &[u8]) -> Result<Option<u6
 
 /// The path at `path` in `root`, and its folder in `root`, when it is a
 /// plain path inside it.
-fn inside<'a>(root: &Path, path: &'a str) -> Result<(PathBuf, &'a Path)> {
+pub(super) fn inside<'a>(root: &Path, path: &'a str) -> Result<(PathBuf, &'a Path)> {
     let rel = Path::new(path);
     // Never the tree's `.git`, which ties it to tether's copy, nor a
     // repository's inside it, in any case, since a case-insensitive disk

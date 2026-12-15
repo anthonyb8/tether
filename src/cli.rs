@@ -92,6 +92,19 @@ pub enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// On the laptop, once the server is back, hand every tree taken over back to it
+    Handback {
+        /// In a tree changed on both since the takeover, the version that wins; the other is saved
+        #[arg(long, value_enum)]
+        keep: Option<Side>,
+    },
+}
+
+/// A side of the link, for `handback --keep`.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum Side {
+    Laptop,
+    Server,
 }
 
 #[derive(Debug, Subcommand)]

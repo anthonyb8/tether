@@ -34,6 +34,12 @@
 //! server's to them from then on, and tells the hub, which sends them
 //! nothing and warns on the server that they are taken over.
 //!
+//! Once the server is back, `tether handback` on the laptop sends it what
+//! changed in each tree since ([`handback`]), commits, files and folders,
+//! which the hub writes into its trees ([`landing`]), unless the server
+//! changed a tree too; then the server is the writer again, and the mirror
+//! carries on from there.
+//!
 //! Settings live in `~/.config/tether/mirror.toml`, apart from
 //! `config.toml`, which an older tether would refuse for a key it does not
 //! know: `enabled` on the laptop, `roots` and `folders` on the server.
@@ -42,6 +48,9 @@
 mod files;
 #[cfg(target_os = "linux")]
 mod folders;
+pub mod handback;
+#[cfg(target_os = "linux")]
+mod landing;
 pub mod laptop;
 #[cfg(target_os = "linux")]
 pub mod server;
@@ -49,12 +58,14 @@ pub mod takeover;
 #[cfg(target_os = "linux")]
 mod watch;
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -74,6 +85,24 @@ pub const PREFIX: u64 = 64 * 1024;
 
 /// What names a tree in a folder's template.
 const KEY: &str = "{key}";
+
+/// The most a file may be once compressed: larger ones are left behind and
+/// named in `tether mirror status`.
+const MAX_FILE: usize = 32 * 1024 * 1024;
+
+/// The most of a bundle one request carries, either way: far under the
+/// link's largest message, and a few seconds at a slow link's speed.
+const PIECE: u64 = 16 * 1024 * 1024;
+
+/// The most compressed bytes a batch of files gathers before it is sent,
+/// either way; one file up to [`MAX_FILE`] goes alone, still far under the
+/// link's largest message.
+const BATCH: usize = 16 * 1024 * 1024;
+
+/// The most of a growing file's bytes one change carries, either way, so a
+/// transcript's first copy crosses in pieces, each far under the link's
+/// largest message.
+const CHUNK: u64 = 8 * 1024 * 1024;
 
 /// Each tree's folders outside it that are mirrored when `folders` names
 /// none: its Claude transcripts, its keel run, and the runs keel archived.
@@ -250,7 +279,6 @@ fn hash_of(path: &Path, len: u64) -> io::Result<Option<Hash>> {
 /// Whether a folder on the way from `root` to `rel`, a path a laptop named
 /// inside it, is a link on this machine, through which reading `rel` would
 /// leave `root`. A folder not there is no way out.
-#[cfg(target_os = "linux")]
 fn through_link(root: &Path, rel: &Path) -> bool {
     let Some(parent) = rel.parent() else {
         return false;
@@ -484,6 +512,252 @@ pub fn probe_tree() -> Result<PathBuf> {
     Ok(tree)
 }
 
+/// The git tree of every working file of the tree at `root` that git does
+/// not ignore, as `git add -A` into an empty index and `git write-tree`
+/// make it, so the same files give the same id on either machine. The
+/// index is one of its own, so the tree's own is left as it is.
+fn working_tree(root: &Path) -> Result<String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = config::cache_dir()?.join("mirror");
+    fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+    let index = dir.join(format!(
+        "index-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_file(&index);
+    let written = run(git()
+        .arg("-C")
+        .arg(root)
+        .env("GIT_INDEX_FILE", &index)
+        .args(["add", "-A"]))
+    .and_then(|_| {
+        run(git()
+            .arg("-C")
+            .arg(root)
+            .env("GIT_INDEX_FILE", &index)
+            .arg("write-tree"))
+    });
+    let _ = fs::remove_file(&index);
+    Ok(written?.trim_end().to_owned())
+}
+
+/// The commit the tree at `root` has checked out.
+fn head_of(root: &Path) -> Result<String> {
+    let mut cmd = git();
+    cmd.arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"]);
+    Ok(run(&mut cmd)?.trim_end().to_owned())
+}
+
+/// The branch the tree at `root` is on, `None` for a detached HEAD.
+fn branch_of(root: &Path) -> Result<Option<String>> {
+    let mut cmd = git();
+    cmd.arg("-C").arg(root).args(["symbolic-ref", "-q", "HEAD"]);
+    let out = cmd.output().context("could not run git")?;
+    // symbolic-ref exits 1 for a detached HEAD.
+    if out.status.code() == Some(1) {
+        return Ok(None);
+    }
+    check(&cmd, &out)?;
+    let name = String::from_utf8_lossy(&out.stdout);
+    Ok(name
+        .trim_end()
+        .strip_prefix("refs/heads/")
+        .map(str::to_owned))
+}
+
+/// A UTC time, `secs` since the Unix epoch, as `20261215T013050Z`, which
+/// names what a handback saves and sorts by when.
+fn stamp(secs: u64) -> String {
+    let (days, rest) = (secs / 86400, secs % 86400);
+    // Days since 1970-01-01 to a civil date, after Howard Hinnant's
+    // `civil_from_days`, so no calendar crate is needed for a name.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
+        rest / 3600,
+        rest / 60 % 60,
+        rest % 60
+    )
+}
+
+/// Saves the working files of the tree at `root` as a commit on its HEAD,
+/// named by a ref of its own in its repository, `refs/tether/kept/` and
+/// the time, as `side` (the server or this laptop) had them before a
+/// handback put the other's version in their place. Returns the ref: one
+/// already kept of the same files on the same HEAD, so a handback run
+/// again after one that failed keeps no second copy.
+fn save_state(root: &Path, side: &str, at: u64) -> Result<String> {
+    let files = working_tree(root)?;
+    let head = head_of(root)?;
+    let kept = run(git().arg("-C").arg(root).args([
+        "for-each-ref",
+        "--format=%(refname) %(tree) %(parent)",
+        "refs/tether/kept/",
+    ]))?;
+    if let Some(name) = kept.lines().find_map(|line| {
+        let mut words = line.split(' ');
+        let name = words.next()?;
+        (words.next() == Some(files.as_str()) && words.next() == Some(head.as_str()))
+            .then(|| name.to_owned())
+    }) {
+        return Ok(name);
+    }
+    let message = format!(
+        "{side}'s version of {}, kept by tether handback",
+        root.display()
+    );
+    let commit = run(git().arg("-C").arg(root).args([
+        "-c",
+        "user.name=tether",
+        "-c",
+        "user.email=tether@localhost",
+        "commit-tree",
+        &files,
+        "-p",
+        &head,
+        "-m",
+        &message,
+    ]))?;
+    let commit = commit.trim_end();
+    let base = format!("refs/tether/kept/{}", stamp(at));
+    // A ref made only where none is, so two trees of one repository saved
+    // in the same second each keep their own.
+    for n in 1.. {
+        let name = if n == 1 {
+            base.clone()
+        } else {
+            format!("{base}-{n}")
+        };
+        let made = run(git()
+            .arg("-C")
+            .arg(root)
+            .args(["update-ref", &name, commit, ""]));
+        if made.is_ok() {
+            return Ok(name);
+        }
+        if n == 100 {
+            made?;
+        }
+    }
+    unreachable!("the loop returns or fails by its 100th name")
+}
+
+/// Copies each of `files`, a folder and a path in it, to the same path
+/// under `~/.local/state/tether/kept/` and the name of `kept`, the ref
+/// [`save_state`] kept the tree's working files under, as a side had them
+/// before a handback put the other's version in their place, and returns
+/// where they went, `None` when there were none. A file is never read
+/// through a link, which could lead out of its folder, and a copy kept
+/// before under the same name is written over.
+fn aside(files: &[(PathBuf, String)], kept: &str) -> Result<Option<PathBuf>> {
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+    let name = kept.strip_prefix("refs/tether/kept/").unwrap_or(kept);
+    let to = config::state_dir()?.join("kept").join(name);
+    for (folder, path) in files {
+        let rel = Path::new(path);
+        let plain = rel
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+        if !plain || through_link(folder, rel) {
+            bail!("{path:?} is not a plain path in {}", folder.display());
+        }
+        let from = folder.join(rel);
+        let mut source = match fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&from)
+        {
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            result => result.with_context(|| format!("could not read {}", from.display()))?,
+        };
+        let under = folder.strip_prefix(&home).unwrap_or(folder);
+        let under = under.strip_prefix("/").unwrap_or(under);
+        let target = to.join(under).join(rel);
+        if let Some(dir) = target.parent() {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("could not create {}", dir.display()))?;
+        }
+        let mut copy = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&target)
+            .with_context(|| format!("could not write {}", target.display()))?;
+        io::copy(&mut source, &mut copy)
+            .with_context(|| format!("could not copy {}", from.display()))?;
+    }
+    Ok(Some(to))
+}
+
+/// A BLAKE3 hash written as hex, as a takeover records each file's, read
+/// back; `None` when it is not one.
+fn unhex(text: &str) -> Option<Hash> {
+    let mut hash = [0; 32];
+    if text.len() != 64 {
+        return None;
+    }
+    for (byte, pair) in hash.iter_mut().zip(text.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(hash)
+}
+
+/// Whether the repository at `dir` has `older` and it is in `newer`'s
+/// history; false when it lacks either.
+fn ancestor(dir: &Path, older: &str, newer: &str) -> Result<bool> {
+    let mut cmd = git_in(dir);
+    cmd.args([
+        "merge-base",
+        "--is-ancestor",
+        "--end-of-options",
+        older,
+        newer,
+    ]);
+    let out = cmd.output().context("could not run git")?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        // 1 when it is not; 128 when either commit is not here.
+        Some(1 | 128) => Ok(false),
+        _ => {
+            check(&cmd, &out)?;
+            Ok(false)
+        }
+    }
+}
+
+/// Those of `oids` the repository at `dir` has, which alone can be left
+/// out of a bundle.
+fn present(dir: &Path, oids: &[String]) -> Result<Vec<String>> {
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let out = run_with(
+        git_in(dir).args(["cat-file", "--batch-check=%(objectname) %(objecttype)"]),
+        format!("{}\n", oids.join("\n")).as_bytes(),
+    )?;
+    Ok(out
+        .lines()
+        .filter_map(|line| line.strip_suffix(" commit"))
+        .map(str::to_owned)
+        .collect())
+}
+
 /// The socket a running `tether connect` answers the laptop's mirror
 /// commands on.
 fn socket_path() -> Result<PathBuf> {
@@ -591,5 +865,85 @@ fn ago(secs: u64) -> String {
         3600..86400 => format!("{} h ago", secs / 3600),
         86400..172800 => "1 day ago".into(),
         _ => format!("{} days ago", secs / 86400),
+    }
+}
+
+/// `file`'s bytes compressed, and their hash, in one pass, or `None` once
+/// they pass [`MAX_FILE`] compressed, reading no further.
+fn pack(file: impl io::Read) -> io::Result<Option<(Vec<u8>, Hash)>> {
+    let over = Cell::new(false);
+    let failed = Cell::new(None);
+    let mut hasher = blake3::Hasher::new();
+    let mut out = Capped {
+        data: Vec::new(),
+        over: &over,
+    };
+    let source = Source {
+        file,
+        hasher: &mut hasher,
+        over: &over,
+        failed: &failed,
+    };
+    ruzstd::encoding::compress(
+        source,
+        &mut out,
+        ruzstd::encoding::CompressionLevel::Fastest,
+    );
+    if let Some(err) = failed.take() {
+        return Err(err);
+    }
+    if over.get() {
+        return Ok(None);
+    }
+    Ok(Some((out.data, *hasher.finalize().as_bytes())))
+}
+
+/// A file's bytes on their way to the compressor, hashed as they pass.
+/// Neither it nor [`Capped`] ever fails, as the compressor panics on an
+/// error: a read that fails is kept aside and ends the file, and so does
+/// the output passing its cap.
+struct Source<'a, R> {
+    file: R,
+    hasher: &'a mut blake3::Hasher,
+    over: &'a Cell<bool>,
+    failed: &'a Cell<Option<io::Error>>,
+}
+
+impl<R: io::Read> io::Read for Source<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.over.get() {
+            return Ok(0);
+        }
+        match self.file.read(buf) {
+            Ok(n) => {
+                self.hasher.update(&buf[..n]);
+                Ok(n)
+            }
+            Err(err) => {
+                self.failed.set(Some(err));
+                Ok(0)
+            }
+        }
+    }
+}
+
+/// The compressed bytes, up to [`MAX_FILE`].
+struct Capped<'a> {
+    data: Vec<u8>,
+    over: &'a Cell<bool>,
+}
+
+impl Write for Capped<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.data.len() + buf.len() > MAX_FILE {
+            self.over.set(true);
+        } else if !self.over.get() {
+            self.data.extend_from_slice(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }

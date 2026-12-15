@@ -360,6 +360,11 @@ impl Hub {
             Request::Screenshot { image } => hub.screenshot(&machine, &image),
             Request::MirrorStatus => hub.mirror_status_for(&from),
             Request::MirrorWriting { writing } => hub.mirror_writing(&from, writing),
+            request @ (Request::MirrorCompare { .. }
+            | Request::MirrorPiece { .. }
+            | Request::MirrorReturn { .. }
+            | Request::MirrorFiles { .. }
+            | Request::MirrorFolder { .. }) => hub.mirror_handback(&from, request),
             _ => Ack::error("the server does not take this request from the laptop"),
         });
         #[cfg(target_os = "linux")]
@@ -653,6 +658,16 @@ impl Hub {
             return mirror.taken_over(link, writing);
         }
         let _ = (link, writing);
+        Ack::error(MIRROR_OFF)
+    }
+
+    /// Answers a request of a handback from the laptop on `link`.
+    fn mirror_handback(&self, link: &Arc<Link>, request: Request) -> Ack {
+        #[cfg(target_os = "linux")]
+        if let Some(mirror) = &self.mirror {
+            return mirror.handback(link, request);
+        }
+        let _ = (link, request);
         Ack::error(MIRROR_OFF)
     }
 

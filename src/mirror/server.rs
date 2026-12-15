@@ -24,6 +24,12 @@
 //! A laptop that took a tree over says so as it joins, and is sent nothing
 //! of that tree or its repository from then: no update, file, folder,
 //! catch-up or removal.
+//!
+//! When it hands trees back, it sends the hub its commits, files and
+//! folders by the same requests, which the hub writes into its trees
+//! ([`super::landing`]) without watching them meanwhile, so what it writes
+//! is not sent back as a save. Once the laptop says it no longer writes
+//! them, each laptop's copy of each catches up, and the mirror carries on.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -38,23 +44,16 @@ use anyhow::{Context, Result};
 
 use super::files::{self, Loaded, Watcher};
 use super::folders::{self, Found};
-use super::{git_in, run, run_with};
+use super::{BATCH, PIECE, git_in, landing, run};
 use crate::bench::Charge;
 use crate::config;
 use crate::hub::answer;
 use crate::link::{Failed, Link};
 use crate::protocol::{
-    Ack, Blob, Change, Hash, Have, Held, Holding, Kept, Kind, Length, Repo, Request, TreeState,
-    TreeStatus, Writing,
+    Ack, Blob, Change, Compared, Handback, Handed, Hash, Have, Held, Holding, Kept, Kind, Length,
+    Repo, Request, TreeState, TreeStatus, Writing,
 };
 
-/// The most of a bundle one request carries: far under the link's
-/// largest message, and a few seconds at a slow link's speed.
-const PIECE: u64 = 16 * 1024 * 1024;
-/// The most compressed bytes a batch of files gathers before it is sent;
-/// one file up to [`files::MAX_FILE`] goes alone, still far under the
-/// link's largest message.
-const BATCH: usize = 16 * 1024 * 1024;
 /// A file larger than this is read once the files before it are sent, as
 /// reading and compressing it takes a while.
 const LARGE: u64 = 1024 * 1024;
@@ -132,6 +131,10 @@ struct Peer {
     /// so nothing of them or their repositories is sent to it; said as it
     /// joins, and again when it takes trees over while joined.
     writing: Mutex<Vec<Writing>>,
+    /// The trees of those it is handing back now, whose changes the hub
+    /// does not watch for while it writes them, so what it writes is not
+    /// sent back as a save.
+    applying: Mutex<BTreeSet<String>>,
     repos: Mutex<HashMap<String, Sync>>,
     /// Each tree's files, by its path.
     files: Mutex<HashMap<String, Files>>,
@@ -324,6 +327,7 @@ impl Server {
             link,
             off,
             writing: Mutex::new(writing),
+            applying: Mutex::default(),
             repos: Mutex::new(
                 haves
                     .into_iter()
@@ -493,6 +497,16 @@ impl Server {
             .collect()
     }
 
+    /// Whether a laptop is handing `tree` back now, so the hub's own writes
+    /// to it are not watched for.
+    fn applying(&self, tree: &str) -> bool {
+        self.peers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|peer| peer.applying.lock().unwrap().contains(tree))
+    }
+
     /// The laptops with the mirror on that did not take over `tree`, which
     /// its changes go to.
     fn sending(&self, tree: &str) -> Vec<Arc<Peer>> {
@@ -508,6 +522,9 @@ impl Server {
         let Some(key) = tree.to_str() else {
             return;
         };
+        if self.applying(key) {
+            return;
+        }
         for peer in self.sending(key) {
             peer.files
                 .lock()
@@ -527,6 +544,9 @@ impl Server {
         let Some(key) = tree.to_str() else {
             return;
         };
+        if self.applying(key) {
+            return;
+        }
         for peer in self.sending(key) {
             peer.files
                 .lock()
@@ -882,6 +902,9 @@ impl Server {
         let Some(key) = folder.to_str() else {
             return;
         };
+        if self.applying(tree) {
+            return;
+        }
         for peer in self.sending(tree) {
             {
                 let mut folders = peer.folders.lock().unwrap();
@@ -902,6 +925,9 @@ impl Server {
         let Some(key) = folder.to_str() else {
             return;
         };
+        if self.applying(tree) {
+            return;
+        }
         for peer in self.sending(tree) {
             peer.folders
                 .lock()
@@ -1417,24 +1443,207 @@ impl Server {
             .unwrap_or_default()
     }
 
-    /// Records every tree the laptop on `link` writes now, as it took more
-    /// over while joined; from then nothing of them is sent, and what is
-    /// crossing stops at its next batch.
-    pub fn taken_over(&self, link: &Arc<Link>, writing: Vec<Writing>) -> Ack {
-        let peer = self
-            .peers
+    /// The laptop on `link`, once the hub asked it about the mirror.
+    fn peer(&self, link: &Arc<Link>) -> Option<Arc<Peer>> {
+        self.peers
             .lock()
             .unwrap()
             .iter()
             .find(|peer| Arc::ptr_eq(&peer.link, link))
-            .cloned();
-        match peer {
-            Some(peer) => {
-                *peer.writing.lock().unwrap() = writing;
-                Ack::ok()
+            .cloned()
+    }
+
+    /// Records every tree the laptop on `link` writes now, as it took more
+    /// over while joined, or handed some back; from then nothing of those
+    /// it writes is sent, and what is crossing stops at its next batch.
+    /// Each tree it handed back, and each it was handing back, is caught
+    /// up on every laptop it goes to, as the hub did not watch it while it
+    /// wrote the laptop's version in; and each repository it no longer
+    /// writes any tree of is sent to it again.
+    pub fn taken_over(self: &Arc<Self>, link: &Arc<Link>, writing: Vec<Writing>) -> Ack {
+        let Some(peer) = self.peer(link) else {
+            return Ack::error("the server's mirror has not asked this laptop about the mirror");
+        };
+        let was = std::mem::replace(&mut *peer.writing.lock().unwrap(), writing);
+        let applied = std::mem::take(&mut *peer.applying.lock().unwrap());
+        let released: Vec<Writing> = was
+            .into_iter()
+            .filter(|tree| !peer.writes_tree(&tree.tree))
+            .collect();
+        let trees: BTreeSet<&str> = released
+            .iter()
+            .map(|tree| tree.tree.as_str())
+            .chain(applied.iter().map(String::as_str))
+            .collect();
+        for tree in trees {
+            for to in self.sending(tree) {
+                self.catch_up_later(&to, tree);
             }
-            None => Ack::error("the server's mirror has not asked this laptop about the mirror"),
         }
+        let repos: BTreeSet<&str> = released.iter().map(|tree| tree.repo.as_str()).collect();
+        for repo in repos {
+            self.kick(&peer, repo);
+        }
+        Ack::ok()
+    }
+
+    /// Answers a request of a handback from the laptop on `link`, for a
+    /// repository and its trees it took over, never another.
+    pub fn handback(self: &Arc<Self>, link: &Arc<Link>, request: Request) -> Ack {
+        let Some(peer) = self.peer(link) else {
+            return Ack::error("the server's mirror has not asked this laptop about the mirror");
+        };
+        let result = match request {
+            Request::MirrorCompare {
+                repo,
+                branches,
+                trees,
+            } => landing::compare_ok(&branches, &trees)
+                .and_then(|()| self.giving(&peer, &repo, &[]))
+                .and_then(|source| {
+                    // Each handback begins with a compare, so what one that
+                    // stopped part way left here goes.
+                    landing::forget(&repo)?;
+                    let branches = landing::tips(&source.dir, &branches)?;
+                    let trees = trees
+                        .iter()
+                        .map(|since| {
+                            if peer.writes_tree(&since.tree) {
+                                landing::stood(&source, since, &self.templates)
+                            } else {
+                                landing::missing(&since.tree, "this laptop did not take it over")
+                            }
+                        })
+                        .collect();
+                    Ok(Ack {
+                        handback: Some(Box::new(Handback {
+                            compared: Some(Compared { branches, trees }),
+                            handed: Vec::new(),
+                        })),
+                        ..Ack::ok()
+                    })
+                }),
+            Request::MirrorPiece { repo, offset, data } => self
+                .giving(&peer, &repo, &[])
+                .and_then(|_| super::laptop::write_piece(&landing::spool(&repo)?, offset, &data.0))
+                .map(|()| Ack::ok()),
+            Request::MirrorReturn {
+                repo,
+                bundle,
+                moves,
+                trees,
+            } => {
+                let paths: Vec<&str> = trees.iter().map(|tree| tree.tree.as_str()).collect();
+                landing::return_ok(&moves, &trees)
+                    .and_then(|()| self.giving(&peer, &repo, &paths))
+                    .and_then(|source| {
+                        let spool = landing::spool(&repo)?;
+                        if bundle > 0 {
+                            let len = fs::metadata(&spool).map(|meta| meta.len()).unwrap_or(0);
+                            if len != bundle {
+                                anyhow::bail!("the bundle has {len} of its {bundle} bytes here");
+                            }
+                        }
+                        // What it writes the hub does not watch for until the
+                        // laptop says it is done.
+                        peer.applying
+                            .lock()
+                            .unwrap()
+                            .extend(paths.iter().map(|path| (*path).to_owned()));
+                        let given = landing::give_back(
+                            &source,
+                            &repo,
+                            (bundle > 0).then_some(spool.as_path()),
+                            &moves,
+                            &trees,
+                            &self.templates,
+                        );
+                        let _ = landing::forget(&repo);
+                        let given = given?;
+                        // Read again as a walk would, so what the hub sends
+                        // from now, first of all once the laptop says it is
+                        // done, names the branches and HEADs that just moved.
+                        super::watch::publish(self, &source.dir);
+                        let handed = given
+                            .into_iter()
+                            .map(|(tree, saved)| Handed {
+                                tree,
+                                left: None,
+                                saved,
+                            })
+                            .collect();
+                        Ok(Ack {
+                            handback: Some(Box::new(Handback {
+                                compared: None,
+                                handed,
+                            })),
+                            ..Ack::ok()
+                        })
+                    })
+            }
+            Request::MirrorFiles {
+                repo,
+                tree,
+                changes,
+            } => self
+                .giving(&peer, &repo, &[&tree])
+                .and_then(|_| {
+                    let held = landing::Held::Files(changes);
+                    landing::hold(&repo, &tree, &held, &self.templates)
+                })
+                .map(|()| Ack::ok()),
+            Request::MirrorFolder {
+                repo,
+                tree,
+                folder,
+                changes,
+            } => self
+                .giving(&peer, &repo, &[&tree])
+                .and_then(|_| {
+                    let held = landing::Held::Folder { folder, changes };
+                    landing::hold(&repo, &tree, &held, &self.templates)
+                })
+                .map(|()| Ack::ok()),
+            _ => Err(anyhow::anyhow!(
+                "the server does not take this request from the laptop"
+            )),
+        };
+        result.unwrap_or_else(|err| Ack::error(format!("{err:#}")))
+    }
+
+    /// The repository `repo`, when `peer` took over a tree of it and each
+    /// of `trees`, which must be trees of it under the roots.
+    fn giving(&self, peer: &Peer, repo: &str, trees: &[&str]) -> Result<Arc<Source>> {
+        if !peer.writes_repo(repo) {
+            anyhow::bail!("this laptop took over no tree of {repo}");
+        }
+        // A laptop that hands back as soon as it joins may ask before the
+        // hub's first look at the roots is done.
+        let walked = self.walked.0.lock().unwrap();
+        drop(
+            self.walked
+                .1
+                .wait_timeout_while(walked, WALK, |walked| walked.is_none())
+                .unwrap(),
+        );
+        let source = self
+            .source(repo)
+            .with_context(|| format!("the server has no tree of {repo} under its mirror roots"))?;
+        for tree in trees {
+            let taken = peer
+                .writing
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|writing| writing.tree == *tree && writing.repo == repo);
+            if !taken {
+                anyhow::bail!("this laptop did not take over {tree}");
+            }
+            if !source.repo.trees.iter().any(|t| t.path == *tree) {
+                anyhow::bail!("{tree} is not a tree under the server's mirror roots");
+            }
+        }
+        Ok(source)
     }
 
     /// Each tree the mirror sends `peer`, and how far behind its copy is.
@@ -1664,7 +1873,7 @@ fn send(peer: &Peer, source: &Source, haves: &[String]) -> Result<Vec<TreeStatus
     let tips = source.tips();
     let mut len = 0;
     if !tips.iter().all(|tip| haves.contains(tip)) {
-        let haves = present(&source.dir, haves)?;
+        let haves = super::present(&source.dir, haves)?;
         if let Some(bundle) = bundle(source, &haves)? {
             let mut file = fs::File::open(&bundle.0).map_err(anyhow::Error::from)?;
             loop {
@@ -1692,23 +1901,6 @@ fn send(peer: &Peer, source: &Source, haves: &[String]) -> Result<Vec<TreeStatus
         bundle: len,
     })?;
     Ok(ack.trees)
-}
-
-/// Those of `oids` the repository at `dir` has, which alone can be left
-/// out of a bundle.
-fn present(dir: &Path, oids: &[String]) -> Result<Vec<String>> {
-    if oids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let out = run_with(
-        git_in(dir).args(["cat-file", "--batch-check=%(objectname) %(objecttype)"]),
-        format!("{}\n", oids.join("\n")).as_bytes(),
-    )?;
-    Ok(out
-        .lines()
-        .filter_map(|line| line.strip_suffix(" commit"))
-        .map(str::to_owned)
-        .collect())
 }
 
 /// A bundle file, removed when dropped.

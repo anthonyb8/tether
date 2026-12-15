@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::laptop::{self, Made};
-use super::{Settings, git, git_in, run};
+use super::{Settings, git_in, run};
 use crate::protocol::{Ack, Request, Writing};
 use crate::state;
 
@@ -110,7 +110,7 @@ impl Takeover {
     }
 }
 
-fn path() -> Result<PathBuf> {
+pub(super) fn path() -> Result<PathBuf> {
     Ok(laptop::data_dir()?.join("takeover.json"))
 }
 
@@ -275,23 +275,7 @@ fn server_up() -> Result<Option<String>> {
 
 /// How `tree` stands now.
 fn baseline(tree: &Mirrored) -> Result<Baseline> {
-    let root = Path::new(&tree.path);
-    // An index of its own, so the tree's own is left as it is.
-    let index = laptop::data_dir()?.join(format!("baseline-{}.index", std::process::id()));
-    let _ = fs::remove_file(&index);
-    let written = run(git()
-        .arg("-C")
-        .arg(root)
-        .env("GIT_INDEX_FILE", &index)
-        .args(["add", "-A"]))
-    .and_then(|_| {
-        run(git()
-            .arg("-C")
-            .arg(root)
-            .env("GIT_INDEX_FILE", &index)
-            .arg("write-tree"))
-    });
-    let _ = fs::remove_file(&index);
+    let written = super::working_tree(Path::new(&tree.path));
     let mut folders = Vec::new();
     for template in Settings::load()?.folders {
         let folder = super::folder(&template, &tree.path);
@@ -312,7 +296,7 @@ fn baseline(tree: &Mirrored) -> Result<Baseline> {
     Ok(Baseline {
         head: tree.oid.clone(),
         branch: tree.branch.clone(),
-        tree: written?.trim_end().to_owned(),
+        tree: written?,
         folders,
     })
 }
@@ -569,7 +553,7 @@ fn custom_title(dir: &Path) -> Option<String> {
 /// `text` without control characters, such as the escape that starts a
 /// terminal's commands, so a title or path from the server's files cannot
 /// drive the terminal it is printed in.
-fn printable(text: &str) -> String {
+pub(super) fn printable(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 

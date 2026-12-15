@@ -270,7 +270,7 @@ fn repo_of(tree: &Path) -> Option<PathBuf> {
 
 /// Reads the repository at `dir` and sends it on, or says why not; false
 /// when it could not be read.
-fn publish(server: &Arc<Server>, dir: &Path) -> bool {
+pub(super) fn publish(server: &Arc<Server>, dir: &Path) -> bool {
     match read(dir, &server.watched()) {
         Ok(source) => {
             server.publish(source);

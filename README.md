@@ -204,6 +204,30 @@ When `tether connect` is still linked to the server, as with `--force`, `takeove
 Running `takeover` again changes nothing and lists the trees again; a tree mirrored since is taken over then.
 A takeover waits for a write of the server's already under way on the laptop to finish before it records how the trees stand, and none starts after it.
 
+## Hand the trees back to the server
+
+```sh
+tether handback                # on the laptop, once the server is back: the server writes the trees again
+tether handback --keep laptop  # in a tree changed on both, the laptop's version wins
+tether handback --keep server  # in a tree changed on both, the server's version wins
+```
+
+`handback` gives every tree taken over back to the server, through `tether connect`, and fails with a message when it is not linked to the server rather than starting a link of its own.
+For each tree it sends what changed on the laptop since the takeover: new commits as a git bundle, the branch moved to them, the files changed since, whole, and the lines added to its transcripts and run files.
+The server checks each tree first, and the tree stays with the laptop, named with the reason, when a process on the server has its working directory in it, given by its pid and command, or when the server changed it too since the takeover: its HEAD, branch, working files not ignored, or a file in its folders, such as a transcript added to on both sides.
+`--keep laptop` or `--keep server` says which version wins in every tree changed on both.
+The losing side is saved first, where it was: its working files as a commit on its HEAD, under `refs/tether/kept/<time>` in its repository, and its changed transcripts and run files copied to `~/.local/state/tether/kept/<time>/`, by their path under the home directory.
+`handback` prints where each went.
+With `--keep server`, the laptop's changed transcripts and run files are removed only once every tree has landed, so the server's come back whole, and a handback run again after one that failed reuses the same saved copy.
+A tree on a branch made on the laptop, and a repository with a branch or tree made on the laptop, stay with the laptop for now.
+The server holds what the laptop sends and writes it into a tree only at the end, after checking the tree still stands as the laptop last saw it, unless the laptop's version wins over the server's, and that each branch and HEAD is where the laptop says; otherwise it changes nothing.
+So a handback cut off part way leaves the server as it was, and running it again starts afresh.
+It refuses any object id that is not 40 or 64 lowercase hex characters, and any branch name git would not take or that holds a space or a control character.
+Once a tree has landed, the server compares it again, and the laptop gives it back only when the server has it as the laptop does.
+The laptop clears its record of each tree handed back only after every tree sent has landed, then the server writes it again and mirrors it to the laptop, catching up from where the handback left it, without sending back what the handback wrote.
+While a tree is handed back, the server writes into nothing but it and its folders, and no path the laptop sends may leave them.
+Running `handback` again hands back what is still the laptop's.
+
 ## Share a port with your phone
 
 On the server, with a dev server on port 5173:

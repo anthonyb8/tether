@@ -20,14 +20,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 
+use super::CHUNK;
 use super::files::{CEILING, QUIET};
 use super::server::Server;
 use crate::bench::Charge;
 use crate::inotify::{Event, Inotify};
 
-/// The most of a growing file's bytes one change carries, so a transcript's
-/// first copy crosses in pieces, each far under the link's largest message.
-const CHUNK: u64 = 8 * 1024 * 1024;
 /// How far back a folder's first copy reaches: older files cross only once
 /// they change, since a pool's tree paths keep every earlier lease's
 /// sessions.
@@ -479,7 +477,7 @@ pub fn piece(path: &Path, from: u64, to: u64) -> Result<Option<Vec<u8>>> {
 
 /// `bytes`, compressed as every file's are.
 pub fn pack(bytes: &[u8]) -> io::Result<Vec<u8>> {
-    super::files::pack(bytes)?
+    super::pack(bytes)?
         .map(|(data, _)| data)
         .ok_or_else(|| io::Error::other("a piece passed the cap on a compressed file"))
 }

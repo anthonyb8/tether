@@ -8,10 +8,9 @@
 //! watched afresh and marked stale until its next one, which follows at
 //! once.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -25,7 +24,7 @@ use super::server::Server;
 use super::{check, git, run};
 use crate::bench::Charge;
 use crate::inotify::{Event, Inotify};
-use crate::protocol::{Blob, Change, Hash, Held, Kind};
+use crate::protocol::{Blob, Change, Held, Kind};
 
 /// How long the files stay quiet before a burst of saves is sent, so an
 /// editor's write-then-rename, or a formatter's pass over a folder, goes as
@@ -34,9 +33,6 @@ pub(super) const QUIET: Duration = Duration::from_millis(200);
 /// The longest a burst waits, so a build that never stops writing still
 /// sends each second, well inside the 2 s a save has to reach the laptop.
 pub(super) const CEILING: Duration = Duration::from_secs(1);
-/// The most a file may be once compressed: larger ones are left behind and
-/// named in `tether mirror status`.
-pub const MAX_FILE: usize = 32 * 1024 * 1024;
 /// The most paths one `git ls-files` is given, far under the kernel's
 /// limit on a command line.
 const PATHSPECS: usize = 500;
@@ -425,7 +421,7 @@ fn gone(err: &io::Error) -> bool {
 /// A file in a tree, read to send.
 pub enum Loaded {
     Change(Change, Held),
-    /// Over [`MAX_FILE`] once compressed.
+    /// Over [`super::MAX_FILE`] once compressed.
     TooLarge,
     /// Removed since it was saved; its removal is on its way.
     Gone,
@@ -466,7 +462,7 @@ pub fn read(tree: &Path, path: &str) -> Result<Loaded> {
         result => result.with_context(|| format!("could not open {}", full.display()))?,
     };
     let Some((data, hash)) =
-        pack(file).with_context(|| format!("could not read {}", full.display()))?
+        super::pack(file).with_context(|| format!("could not read {}", full.display()))?
     else {
         return Ok(Loaded::TooLarge);
     };
@@ -480,84 +476,4 @@ pub fn read(tree: &Path, path: &str) -> Result<Loaded> {
         exec,
     };
     Ok(Loaded::Change(change, held))
-}
-
-/// `file`'s bytes compressed, and their hash, in one pass, or `None` once
-/// they pass [`MAX_FILE`] compressed, reading no further.
-pub(super) fn pack(file: impl io::Read) -> io::Result<Option<(Vec<u8>, Hash)>> {
-    let over = Cell::new(false);
-    let failed = Cell::new(None);
-    let mut hasher = blake3::Hasher::new();
-    let mut out = Capped {
-        data: Vec::new(),
-        over: &over,
-    };
-    let source = Source {
-        file,
-        hasher: &mut hasher,
-        over: &over,
-        failed: &failed,
-    };
-    ruzstd::encoding::compress(
-        source,
-        &mut out,
-        ruzstd::encoding::CompressionLevel::Fastest,
-    );
-    if let Some(err) = failed.take() {
-        return Err(err);
-    }
-    if over.get() {
-        return Ok(None);
-    }
-    Ok(Some((out.data, *hasher.finalize().as_bytes())))
-}
-
-/// A file's bytes on their way to the compressor, hashed as they pass.
-/// Neither it nor [`Capped`] ever fails, as the compressor panics on an
-/// error: a read that fails is kept aside and ends the file, and so does
-/// the output passing its cap.
-struct Source<'a, R> {
-    file: R,
-    hasher: &'a mut blake3::Hasher,
-    over: &'a Cell<bool>,
-    failed: &'a Cell<Option<io::Error>>,
-}
-
-impl<R: io::Read> io::Read for Source<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.over.get() {
-            return Ok(0);
-        }
-        match self.file.read(buf) {
-            Ok(n) => {
-                self.hasher.update(&buf[..n]);
-                Ok(n)
-            }
-            Err(err) => {
-                self.failed.set(Some(err));
-                Ok(0)
-            }
-        }
-    }
-}
-
-/// The compressed bytes, up to [`MAX_FILE`].
-struct Capped<'a> {
-    data: Vec<u8>,
-    over: &'a Cell<bool>,
-}
-
-impl Write for Capped<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.data.len() + buf.len() > MAX_FILE {
-            self.over.set(true);
-        } else if !self.over.get() {
-            self.data.extend_from_slice(buf);
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }

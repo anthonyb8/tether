@@ -528,6 +528,107 @@ pub mod wire {
         MirrorWriting {
             writing: Vec<Writing>,
         },
+        MirrorCompare {
+            repo: String,
+            branches: Vec<Ref>,
+            trees: Vec<Since>,
+        },
+        MirrorReturn {
+            repo: String,
+            bundle: u64,
+            moves: Vec<Move>,
+            trees: Vec<Returning>,
+        },
+        MirrorHandback {
+            keep: Option<Keep>,
+        },
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Keep {
+        Laptop,
+        Server,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Since {
+        pub tree: String,
+        pub head: String,
+        pub branch: Option<String>,
+        pub files: String,
+        pub outside: Vec<Entry>,
+        pub folders: Vec<Holding>,
+        pub since: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Entry {
+        pub path: String,
+        pub mode: u32,
+        pub oid: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Handback {
+        pub compared: Option<Compared>,
+        pub handed: Vec<Handed>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Compared {
+        pub branches: Vec<Tip>,
+        pub trees: Vec<Stood>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Tip {
+        pub name: String,
+        pub oid: String,
+        pub holds: bool,
+        pub checked_out: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Stood {
+        pub tree: String,
+        pub missing: Option<String>,
+        pub busy: Vec<Busy>,
+        pub head: String,
+        pub branch: Option<String>,
+        pub files: String,
+        pub changed: Vec<String>,
+        pub folders: Vec<Holding>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Busy {
+        pub pid: u32,
+        pub command: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Move {
+        pub name: String,
+        pub from: String,
+        pub to: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Returning {
+        pub tree: String,
+        pub head: String,
+        pub branch: Option<String>,
+        pub save: bool,
+        pub aside: Vec<String>,
+        pub since: Since,
+        pub seen: Stood,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Handed {
+        pub tree: String,
+        pub left: Option<String>,
+        pub saved: Vec<String>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -700,6 +801,7 @@ pub mod wire {
         pub lengths: Vec<Length>,
         pub manifest: Option<Box<Manifest>>,
         pub writing: Vec<Writing>,
+        pub handback: Option<Box<Handback>>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

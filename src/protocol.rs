@@ -58,7 +58,8 @@ pub enum Request {
     /// A piece of a repository's bundle, written at `offset` into the
     /// laptop's spool for `repo`, the server's git directory; the first
     /// starts it afresh. A bundle crosses in pieces, as a repository's
-    /// first copy is far over [`crate::link::MAX_MESSAGE`].
+    /// first copy is far over [`crate::link::MAX_MESSAGE`]. A laptop
+    /// handing trees back sends the hub its own commits the same way.
     MirrorPiece {
         repo: String,
         offset: u64,
@@ -75,7 +76,9 @@ pub enum Request {
     /// worktree of the repository whose git directory is `repo`, which the
     /// laptop makes its copy of the tree match. A burst of saves goes as
     /// one, and a large one in several, each far under
-    /// [`crate::link::MAX_MESSAGE`].
+    /// [`crate::link::MAX_MESSAGE`]. A laptop handing the tree back sends
+    /// the hub its own files the same way, which the hub holds until
+    /// [`Request::MirrorReturn`] writes them in.
     MirrorFiles {
         repo: String,
         tree: String,
@@ -90,7 +93,9 @@ pub enum Request {
     /// its keel run, which the laptop makes its copy match while it holds
     /// the tree as a worktree of the copy of `repo`. A folder is named
     /// after its tree, so the laptop writes only into one named after a
-    /// tree it holds; answered with [`Ack::lengths`].
+    /// tree it holds; answered with [`Ack::lengths`]. A laptop handing the
+    /// tree back sends the hub its own changes the same way, which the hub
+    /// holds until [`Request::MirrorReturn`] writes them in.
     MirrorFolder {
         repo: String,
         tree: String,
@@ -115,6 +120,39 @@ pub enum Request {
     /// naming every tree it writes now, as its hello would, so the hub
     /// stops sending them at once rather than at the next join.
     MirrorWriting { writing: Vec<Writing> },
+    /// Sent by a laptop handing back trees of the repository whose git
+    /// directory on the server is `repo`: its branches, and how each of
+    /// `trees` stood when it was taken over. Answered with
+    /// [`Ack::compared`], how the server's branches and trees stand now,
+    /// from which the laptop tells which side changed each; and sent again
+    /// once its changes are across, to check they landed.
+    MirrorCompare {
+        repo: String,
+        branches: Vec<Ref>,
+        trees: Vec<Since>,
+    },
+    /// Sent by a laptop handing back trees of `repo`, once a bundle of the
+    /// commits the server lacks, `bundle` bytes long, is spooled there by
+    /// [`Request::MirrorPiece`]s, and the trees' files are held there by
+    /// [`Request::MirrorFiles`] and [`Request::MirrorFolder`]: the hub
+    /// moves each branch in `moves`, puts each of `trees` on its branch and
+    /// commit, and writes the files held for it, having first saved the
+    /// server's own state of each the laptop's version wins over. Until
+    /// then nothing in the trees changes, so a handback cut off part way
+    /// leaves the server as it was. Answered with [`Handback::handed`],
+    /// saying where what was saved went.
+    MirrorReturn {
+        repo: String,
+        bundle: u64,
+        moves: Vec<Move>,
+        trees: Vec<Returning>,
+    },
+    /// `tether handback`, asked of the `tether connect` running on the
+    /// laptop on its socket, which hands every tree taken over back to the
+    /// server over its link; never sent over the link itself. `keep` says
+    /// which side's version of a tree changed on both wins. Answered with
+    /// [`Handback::handed`].
+    MirrorHandback { keep: Option<Keep> },
 }
 
 /// A BLAKE3 hash, which names an image's bytes wherever they are kept.
@@ -162,8 +200,20 @@ impl Request {
             Request::MirrorCaughtUp { .. } => Duration::from_secs(10),
             // Removes the files of each of the copy's trees.
             Request::MirrorGone { .. } => Duration::from_secs(60),
-            // Records a list.
+            // Records a list, and once the laptop hands trees back, starts
+            // sending them again on threads of their own.
             Request::MirrorWriting { .. } => Duration::from_secs(10),
+            // git reads every file of each tree, as a catch-up does, and
+            // for a tree changed on the server builds how it stood.
+            Request::MirrorCompare { .. } => Duration::from_secs(600),
+            // Unbundles the laptop's commits, reads each tree's files to see
+            // it stands as compared or to save it, and writes the files
+            // held for it.
+            Request::MirrorReturn { .. } => Duration::from_secs(600),
+            // Every tree taken over crosses whole in it, each request of it
+            // with a timeout of its own, so this only bounds how long the
+            // command waits on a `tether connect` that stopped answering.
+            Request::MirrorHandback { .. } => Duration::from_secs(4 * 60 * 60),
         }
     }
 
@@ -183,7 +233,10 @@ impl Request {
             | Request::MirrorManifest { .. }
             | Request::MirrorCaughtUp { .. }
             | Request::MirrorGone { .. }
-            | Request::MirrorWriting { .. } => Stream::Bulk,
+            | Request::MirrorWriting { .. }
+            | Request::MirrorCompare { .. }
+            | Request::MirrorReturn { .. }
+            | Request::MirrorHandback { .. } => Stream::Bulk,
             _ => Stream::Control,
         }
     }
@@ -211,6 +264,9 @@ impl Request {
                 | Request::MirrorCaughtUp { .. }
                 | Request::MirrorGone { .. }
                 | Request::MirrorWriting { .. }
+                | Request::MirrorCompare { .. }
+                | Request::MirrorReturn { .. }
+                | Request::MirrorHandback { .. }
         )
     }
 }
@@ -371,6 +427,143 @@ pub struct Ack {
     /// hub then sends nothing of; for a status request, the same of the
     /// laptop named in `laptop`, so the server warns of them.
     pub writing: Vec<Writing>,
+    /// For a handback and the requests of it: what the server or the
+    /// laptop says of the trees; boxed, as every other ack is far smaller.
+    pub handback: Option<Box<Handback>>,
+}
+
+/// What an ack says of the trees a laptop hands back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Handback {
+    /// For a mirror compare: how the server's branches and trees stand.
+    pub compared: Option<Compared>,
+    /// For a handback: what became of each tree; for a mirror return,
+    /// where the server saved its own state of each tree it gave up.
+    pub handed: Vec<Handed>,
+}
+
+/// Which side's version of a tree changed on both since a takeover wins
+/// when it is handed back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Keep {
+    Laptop,
+    Server,
+}
+
+/// A tree as it stood when a laptop took it over, as handing it back
+/// tells the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Since {
+    pub tree: String,
+    /// The commit HEAD named, and the branch it was on, `None` detached.
+    pub head: String,
+    pub branch: Option<String>,
+    /// The git tree of its working files git does not ignore.
+    pub files: String,
+    /// Each file of that git tree whose blob is not HEAD's, or that HEAD
+    /// has and it has not, so the server can build the same tree from
+    /// HEAD without the blobs, and name each file it changed since.
+    pub outside: Vec<Entry>,
+    /// Each file in its folders outside it, such as its transcripts.
+    pub folders: Vec<Holding>,
+    /// A time before any change the server made that the laptop may not
+    /// have seen, in seconds since the Unix epoch: the server lists these
+    /// folders' files written since then and those in `folders`, and
+    /// leaves out older ones a laptop's first copy never carried.
+    pub since: u64,
+}
+
+/// A file of a git tree, by its path in it: its mode, as git writes it in
+/// octal, and its blob; `None` for a file the tree does not have.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub path: String,
+    pub mode: u32,
+    pub oid: Option<String>,
+}
+
+/// How the server's branches and trees stand, for a handback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compared {
+    pub branches: Vec<Tip>,
+    pub trees: Vec<Stood>,
+}
+
+/// A local branch on the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tip {
+    /// Its full name, such as `refs/heads/main`.
+    pub name: String,
+    pub oid: String,
+    /// Whether the laptop's branch of the same name is already in its
+    /// history, so the server moved it on and the laptop did not.
+    pub holds: bool,
+    /// Each worktree on the server it is checked out in, mirrored or not.
+    pub checked_out: Vec<String>,
+}
+
+/// A tree as it stands on the server now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stood {
+    pub tree: String,
+    /// Why the server has no such tree to take back, `None` when it has.
+    pub missing: Option<String>,
+    /// Each process on the server whose working folder is in it.
+    pub busy: Vec<Busy>,
+    pub head: String,
+    pub branch: Option<String>,
+    /// The git tree of its working files git does not ignore.
+    pub files: String,
+    /// Each file whose blob differs from the one it had when taken over,
+    /// by its path in the tree; empty when `files` is the same.
+    pub changed: Vec<String>,
+    /// Each file in its folders the laptop named or written since then.
+    pub folders: Vec<Holding>,
+}
+
+/// A process, by its id and command line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Busy {
+    pub pid: u32,
+    pub command: String,
+}
+
+/// A branch a laptop moved while it was the writer, to move on the
+/// server only while it still names `from`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Move {
+    /// Its full name, such as `refs/heads/main`.
+    pub name: String,
+    pub from: String,
+    pub to: String,
+}
+
+/// A tree a laptop hands back: the branch and commit to put it on, and
+/// whether its version wins over the server's, changed too, which the
+/// server first saves, with each file in `aside`, by its whole path in
+/// one of the tree's folders, copied aside. `since` is how it stood at
+/// the takeover, and `seen` how the server said it stood when the laptop
+/// compared; unless `save` is set, the server takes it back only while it
+/// still stands so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Returning {
+    pub tree: String,
+    pub head: String,
+    pub branch: Option<String>,
+    pub save: bool,
+    pub aside: Vec<String>,
+    pub since: Since,
+    pub seen: Stood,
+}
+
+/// What became of a tree handed back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Handed {
+    pub tree: String,
+    /// Why it is still the laptop's, `None` once the server has it back.
+    pub left: Option<String>,
+    /// Where the side whose version lost was saved, a line each.
+    pub saved: Vec<String>,
 }
 
 /// A tree a laptop took over while the server was down, so it, not the

@@ -63,7 +63,10 @@ pub fn handle(
         Request::MirrorStatus | Request::MirrorProbe { .. } => {
             Ack::error("the mirror's status is answered by the hub")
         }
-        Request::MirrorWriting { .. } => Ack::error("the laptop sends this, not the server"),
+        Request::MirrorWriting { .. }
+        | Request::MirrorCompare { .. }
+        | Request::MirrorReturn { .. }
+        | Request::MirrorHandback { .. } => Ack::error("the laptop sends this, not the server"),
     }
 }
 

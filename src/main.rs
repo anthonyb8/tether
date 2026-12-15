@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use clap::Parser;
 
-use cli::{Cli, ClipboardAction, Command, MirrorAction};
+use cli::{Cli, ClipboardAction, Command, MirrorAction, Side};
 
 fn main() -> ExitCode {
     // Run as wl-paste, wl-copy or xclip, through a link the relay made.
@@ -66,6 +66,10 @@ fn main() -> ExitCode {
             MirrorAction::Status => mirror::status(),
         },
         Command::Takeover { force } => mirror::takeover::takeover(force),
+        Command::Handback { keep } => mirror::handback::handback(keep.map(|side| match side {
+            Side::Laptop => protocol::Keep::Laptop,
+            Side::Server => protocol::Keep::Server,
+        })),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
