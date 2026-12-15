@@ -50,6 +50,27 @@ pub enum Request {
     /// Asks the laptop for [`crate::bench::SAMPLE`] bytes on the bulk
     /// stream, so `bench` can time a screenshot-sized transfer.
     Sample,
+    /// Sent by the hub to a laptop as it joins, with the server's home:
+    /// answered with [`Ack::holding`] when the mirror is on there, and with
+    /// an error when the laptop's home differs, since every mirrored path
+    /// must be the same on both.
+    MirrorHello { home: String },
+    /// A piece of a repository's bundle, written at `offset` into the
+    /// laptop's spool for `repo`, the server's git directory; the first
+    /// starts it afresh. A bundle crosses in pieces, as a repository's
+    /// first copy is far over [`crate::link::MAX_MESSAGE`].
+    MirrorPiece {
+        repo: String,
+        offset: u64,
+        data: Blob,
+    },
+    /// A repository as it is on the server, which the laptop makes its copy
+    /// match, after unbundling the `bundle` bytes of pieces spooled before
+    /// it, if any; answered with [`Ack::trees`].
+    Mirror { repo: Repo, bundle: u64 },
+    /// How far behind each mirrored tree is, answered by the hub, for
+    /// `tether mirror status` on either machine.
+    MirrorStatus,
 }
 
 /// A BLAKE3 hash, which names an image's bytes wherever they are kept.
@@ -77,6 +98,15 @@ impl Request {
             // Its budget is a second, but bench reports how long it took
             // rather than that it did not answer.
             Request::Sample => Duration::from_secs(10),
+            // Reads the tips of every repository the laptop holds.
+            Request::MirrorHello { .. } => Duration::from_secs(30),
+            // Up to a piece's 16 MiB, at a slow link's 1 MB/s.
+            Request::MirrorPiece { .. } => Duration::from_secs(120),
+            // A repository's first copy checks out each of its trees, which
+            // for a large one takes minutes.
+            Request::Mirror { .. } => Duration::from_secs(600),
+            // Counts the commits each tree is behind, with git.
+            Request::MirrorStatus => Duration::from_secs(10),
         }
     }
 
@@ -85,7 +115,12 @@ impl Request {
     pub fn stream(&self) -> Stream {
         match self {
             Request::Clipboard { .. } | Request::Screenshot { .. } => Stream::Clipboard,
-            Request::Image { .. } | Request::Fetch { .. } | Request::Sample => Stream::Bulk,
+            Request::Image { .. }
+            | Request::Fetch { .. }
+            | Request::Sample
+            | Request::MirrorHello { .. }
+            | Request::MirrorPiece { .. }
+            | Request::Mirror { .. } => Stream::Bulk,
             _ => Stream::Control,
         }
     }
@@ -197,6 +232,131 @@ pub struct Ack {
     pub missing: bool,
     /// For a fetch: the image's bytes; for a sample, the sample's.
     pub image: Option<Blob>,
+    /// For a mirror hello: what the laptop's copies hold, `None` when the
+    /// mirror is off there.
+    pub holding: Option<Vec<Have>>,
+    /// For a mirror request: each of the repository's trees as the laptop
+    /// now has it; for a mirror status, every tree mirrored to the laptop
+    /// named in `laptop`, and how far behind it is.
+    pub trees: Vec<TreeStatus>,
+}
+
+/// A repository on the server, whole, as the mirror sends it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repo {
+    /// The server's git directory for it, which names it on both machines.
+    pub source: String,
+    /// Every local branch, so work on one nobody has checked out crosses too.
+    pub branches: Vec<Branch>,
+    pub remotes: Vec<Remote>,
+    /// Its trees under the server's mirror roots.
+    pub trees: Vec<Tree>,
+    /// The remote-tracking ref of each branch's upstream, such as
+    /// `refs/remotes/origin/main`, so how far a branch is ahead of its
+    /// upstream reads the same on the laptop.
+    pub tracking: Vec<Ref>,
+}
+
+/// A ref by its full name, and the commit it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ref {
+    pub name: String,
+    pub oid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Branch {
+    /// Without `refs/heads/`.
+    pub name: String,
+    pub oid: String,
+    pub upstream: Option<Upstream>,
+}
+
+/// Where a branch pulls from and pushes to, as `branch.<name>.remote` and
+/// `branch.<name>.merge` say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Upstream {
+    pub remote: String,
+    pub merge: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Remote {
+    pub name: String,
+    pub url: String,
+    /// Its refspecs, as `remote.<name>.fetch` lists them.
+    pub fetch: Vec<String>,
+}
+
+/// A git worktree: where it is, and what it has checked out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tree {
+    pub path: String,
+    /// The branch it is on, `None` for a detached HEAD.
+    pub branch: Option<String>,
+    /// The commit its HEAD names.
+    pub oid: String,
+}
+
+/// The commits a laptop's copy of a repository has, by its tips, so a
+/// bundle leaves out what lies behind them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Have {
+    /// The server's git directory for it, as [`Repo::source`].
+    pub source: String,
+    pub oids: Vec<String>,
+}
+
+/// A mirrored tree, and how far the laptop's copy is behind the server's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeStatus {
+    pub path: String,
+    pub branch: Option<String>,
+    pub oid: String,
+    pub state: TreeState,
+}
+
+impl TreeStatus {
+    pub fn of(tree: &Tree, state: TreeState) -> TreeStatus {
+        TreeStatus {
+            path: tree.path.clone(),
+            branch: tree.branch.clone(),
+            oid: tree.oid.clone(),
+            state,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TreeState {
+    /// On the same branch, at the same commit.
+    InStep,
+    /// This many commits behind, or on another branch at none.
+    Behind(u64),
+    /// On its way to the laptop now.
+    Copying,
+    /// Not sent yet.
+    Waiting,
+    /// Left alone on the laptop, and why, such as a folder tether did not
+    /// make at its path.
+    Refused(String),
+    /// Why the last copy did not apply.
+    Failed(String),
+}
+
+impl std::fmt::Display for TreeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TreeState::InStep => write!(f, "in step"),
+            TreeState::Behind(0) => write!(f, "behind, on its way"),
+            TreeState::Behind(1) => write!(f, "1 commit behind"),
+            TreeState::Behind(n) => write!(f, "{n} commits behind"),
+            TreeState::Copying => write!(f, "copying"),
+            TreeState::Waiting => write!(f, "waiting to be sent"),
+            TreeState::Refused(reason) => write!(f, "left alone: {reason}"),
+            TreeState::Failed(reason) => write!(f, "failed: {reason}"),
+        }
+    }
 }
 
 impl Ack {

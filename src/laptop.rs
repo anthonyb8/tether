@@ -6,9 +6,15 @@ use crate::bench;
 use crate::browser;
 use crate::clipboard::Clipboard;
 use crate::config::Settings;
+use crate::mirror::laptop::Mirror;
 use crate::protocol::{Ack, Blob, Request, check_url};
 
-pub fn handle(request: Request, settings: &Settings, clipboard: &Clipboard) -> Ack {
+pub fn handle(
+    request: Request,
+    settings: &Settings,
+    clipboard: &Clipboard,
+    mirror: &Mirror,
+) -> Ack {
     match request {
         Request::Open { url } => match check_url(&url) {
             Ok(()) => match browser::launch(settings, Some(&url)) {
@@ -35,6 +41,10 @@ pub fn handle(request: Request, settings: &Settings, clipboard: &Clipboard) -> A
             image: Some(Blob(bench::sample())),
             ..Ack::ok()
         },
+        Request::MirrorHello { home } => mirror.hello(&home),
+        Request::MirrorPiece { repo, offset, data } => mirror.piece(&repo, offset, &data.0),
+        Request::Mirror { repo, bundle } => mirror.apply(&repo, bundle),
+        Request::MirrorStatus => Ack::error("the mirror's status is answered by the hub"),
     }
 }
 

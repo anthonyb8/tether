@@ -81,6 +81,11 @@ pub enum Command {
         #[command(subcommand)]
         action: ClipboardAction,
     },
+    /// Check the mirror of the server's trees on the laptop
+    Mirror {
+        #[command(subcommand)]
+        action: MirrorAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -90,6 +95,12 @@ pub enum ClipboardAction {
     /// Share the clipboard again
     Resume,
     /// Say whether the clipboard is shared, paused or off, and why
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MirrorAction {
+    /// List each mirrored tree and how far behind the laptop's copy is
     Status,
 }
 

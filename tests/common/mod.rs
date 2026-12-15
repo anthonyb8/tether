@@ -73,7 +73,7 @@ impl Sandbox {
         // run from one inherits, so a connect is not taken for the
         // background one, which asks the real systemd for the desktop.
         // And no cache directory but the sandbox's, where the hub keeps
-        // images.
+        // images, nor state directory, where the mirror keeps its copies.
         cmd.args(args)
             .env("PATH", path)
             .env("HOME", &self.dir)
@@ -81,6 +81,7 @@ impl Sandbox {
             .env_remove("INVOCATION_ID")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env_remove("TETHER_HOST")
             .env_remove("TETHER_PORT")
             // Nor the X11 display of the desktop the tests run in, whose
@@ -453,7 +454,7 @@ pub mod wire {
 
     use serde::{Deserialize, Serialize};
 
-    pub const HELLO: &str = r#"{"type":"hello","version":5}"#;
+    pub const HELLO: &str = r#"{"type":"hello","version":6}"#;
 
     /// The streams, by their byte.
     pub const CONTROL: u8 = 0;
@@ -462,16 +463,108 @@ pub mod wire {
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub enum Request {
-        Open { url: String },
-        Notify { text: String },
+        Open {
+            url: String,
+        },
+        Notify {
+            text: String,
+        },
         Status,
         Ping,
         Usage,
-        Clipboard { clip: Clip },
-        Image { hash: [u8; 32], data: Vec<u8> },
-        Fetch { hash: [u8; 32] },
-        Screenshot { image: Image },
+        Clipboard {
+            clip: Clip,
+        },
+        Image {
+            hash: [u8; 32],
+            data: Vec<u8>,
+        },
+        Fetch {
+            hash: [u8; 32],
+        },
+        Screenshot {
+            image: Image,
+        },
         Sample,
+        MirrorHello {
+            home: String,
+        },
+        MirrorPiece {
+            repo: String,
+            offset: u64,
+            data: Vec<u8>,
+        },
+        Mirror {
+            repo: Repo,
+            bundle: u64,
+        },
+        MirrorStatus,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Repo {
+        pub source: String,
+        pub branches: Vec<Branch>,
+        pub remotes: Vec<Remote>,
+        pub trees: Vec<Tree>,
+        pub tracking: Vec<Ref>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Ref {
+        pub name: String,
+        pub oid: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Branch {
+        pub name: String,
+        pub oid: String,
+        pub upstream: Option<Upstream>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Upstream {
+        pub remote: String,
+        pub merge: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Remote {
+        pub name: String,
+        pub url: String,
+        pub fetch: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Tree {
+        pub path: String,
+        pub branch: Option<String>,
+        pub oid: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Have {
+        pub source: String,
+        pub oids: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct TreeStatus {
+        pub path: String,
+        pub branch: Option<String>,
+        pub oid: String,
+        pub state: TreeState,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum TreeState {
+        InStep,
+        Behind(u64),
+        Copying,
+        Waiting,
+        Refused(String),
+        Failed(String),
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,6 +594,8 @@ pub mod wire {
         pub upgrade: Option<String>,
         pub missing: bool,
         pub image: Option<Vec<u8>>,
+        pub holding: Option<Vec<Have>>,
+        pub trees: Vec<TreeStatus>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

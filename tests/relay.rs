@@ -600,7 +600,7 @@ fn a_laptop_with_an_older_tether_keeps_its_relay_and_status_names_it() {
 fn a_laptop_with_a_newer_tether_keeps_its_relay_and_status_names_the_server() {
     mismatched(
         "relay-new-laptop",
-        Some(r#"{"type":"hello","version":6}"#),
+        Some(r#"{"type":"hello","version":7}"#),
         "this server",
     );
 }

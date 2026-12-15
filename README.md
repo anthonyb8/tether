@@ -71,7 +71,7 @@ Notifications use `notify-send` on Linux (from libnotify) and `osascript` on mac
 `open` takes only http and https URLs and waits up to 2 seconds for the laptop to confirm, so it works as `BROWSER="tether open"` and a caller can fall back when it exits 1 with `tether: no browser connected`.
 `connect` runs `tether relay` on the server over the same SSH connection, so the server needs tether installed too; without it, `connect` keeps the proxy and says so.
 The laptop and the server talk over that connection in binary frames, either side can start a request, and small messages such as a tab to open go ahead of large transfers.
-Both sides need the same release of tether: when one is older, `connect` keeps the proxy, tabs, notifications and the clipboard stay off, and `tether status` on either side names the one to upgrade.
+Both sides need the same release of tether: when one is older, `connect` keeps the proxy, tabs, notifications, the clipboard and the mirror stay off, and `tether status` on either side names the one to upgrade.
 Set `TETHER_DEBUG=1` before `tether connect --foreground` to print every frame the laptop sends and receives to stderr.
 Several laptops can be connected at once, and `tether status` lists each, the most recent first.
 The most recent gets the tabs and notifications, and the one before takes over again when it leaves.
@@ -129,6 +129,36 @@ A screenshot's bytes cross as a copied image's do, by hash, so one Spectacle bot
 While `tether clipboard pause` is in effect, screenshots are still saved on the server, but not put on the clipboard.
 A screenshot over 64 MiB is not sent, and `tether connect`'s log says so; one taken while not connected stays on the machine.
 Screenshots are sent only from Linux for now: on macOS the folder is not watched.
+
+## Mirror the server's trees to the laptop
+
+Each git worktree under the server's mirror roots is kept on every connected laptop that turns the mirror on, at the same path, on the same branch or detached HEAD and at the same commit, commits never pushed included, so the laptop has them when the server is down.
+Turn it on in `~/.config/tether/mirror.toml` on the laptop:
+
+```toml
+enabled = true
+```
+
+On the server the same file can name the folders whose trees are mirrored, `roots = ["~/.treehouse"]` by default.
+The laptop needs the same home as the server, since each tree goes to the same path; one with another home refuses the mirror, and says so.
+
+```sh
+tether mirror status   # each mirrored tree, and whether it is in step or how far behind
+```
+
+On the server it lists each laptop and its trees; on a laptop, its own, as the server sees them, or as last updated while not connected.
+
+The server's `tether hub` watches each tree's HEAD and its repository's branches with inotify, so nothing polls, and a commit, a checkout or a new tree reaches the laptop within 2 seconds.
+Each repository goes whole each time: every local branch, not only those checked out, with its upstream, the remotes' URLs, and each tree, with a git bundle of only the commits the laptop lacks.
+Each upstream's tracking ref, such as `origin/main`, crosses too, so how far a branch is ahead of its remote reads the same on the laptop.
+A remote that is a path on the server's disk, rather than a URL to another machine, stays behind, with its tracking refs and any upstream on it.
+A repository's first copy goes as a full bundle, in pieces of 16 MiB on the link's bulk stream, so tabs and the clipboard are never held up behind it, and that copy can take a while for a large repository.
+On the laptop each repository is a repository of tether's own in `~/.local/state/tether/mirror/repos` (`$XDG_STATE_HOME/tether` when set), and each tree a worktree of it; tether never touches a clone of yours.
+When a tree's HEAD moves on the server, only its branch, HEAD and index move on the laptop, never its files; a new tree is checked out once as it is added.
+A tree removed on the server is removed on the laptop too.
+A folder at a tree's path that tether did not make, any folder whose `.git` does not point into tether's repositories, is left untouched, and `tether mirror status` names it.
+With `enabled` unset, nothing is sent to the laptop.
+The server's side runs only on Linux.
 
 ## Share a port with your phone
 

@@ -1,0 +1,633 @@
+//! The laptop's side of the mirror, inside `tether connect`: a repository
+//! of tether's own for each of the server's, in tether's state directory,
+//! and each tree a worktree of it at the server's path.
+//!
+//! A tree's `.git` naming a worktree of one of those repositories is what
+//! marks it as made by tether: anything else at a tree's path is the
+//! user's, and is left alone and named in `tether mirror status`.
+//!
+//! When a tree's HEAD moves on the server, only its HEAD and index move
+//! here, never its files, which the server's working files will be mirrored
+//! over; a new tree is checked out once as it is added.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use anyhow::{Context, Result, bail};
+
+use super::{Settings, branches, git, git_in, refs, remotes, run, run_with, socket_path};
+use crate::config;
+use crate::link::Link;
+use crate::protocol::{Ack, Have, Remote, Repo, Request, Tree, TreeState, TreeStatus};
+
+/// What a laptop with the mirror off says, and how to turn it on.
+const OFF: &str = "enabled is not set in ~/.config/tether/mirror.toml on this laptop";
+
+/// The mirror as the last join left it.
+enum Joined {
+    /// No hub has asked for the mirror since `tether connect` started.
+    NotYet,
+    On,
+    /// Off, and why.
+    Off(String),
+}
+
+const OFF_HERE: &str = "the mirror is off on this laptop";
+
+pub struct Mirror {
+    joined: Mutex<Joined>,
+    /// Each repository's trees as last applied, by its source.
+    trees: Mutex<BTreeMap<String, Vec<TreeStatus>>>,
+    /// One per repository, so its pieces and its copy apply one at a
+    /// time, though each request the hub sends is served on a thread of
+    /// its own.
+    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// To the server, while connected.
+    link: Mutex<Option<Arc<Link>>>,
+}
+
+impl Mirror {
+    /// The mirror for the life of `tether connect`, answering `tether
+    /// mirror status` on its socket.
+    pub fn start() -> Arc<Mirror> {
+        let mirror = Arc::new(Mirror {
+            joined: Mutex::new(Joined::NotYet),
+            trees: Mutex::default(),
+            locks: Mutex::default(),
+            link: Mutex::default(),
+        });
+        match listen() {
+            Ok(Some(listener)) => {
+                let serving = Arc::clone(&mirror);
+                thread::spawn(move || {
+                    for stream in listener.incoming().flatten() {
+                        let mirror = Arc::clone(&serving);
+                        thread::spawn(move || mirror.answer(stream));
+                    }
+                });
+            }
+            Ok(None) => {}
+            Err(err) => eprintln!("tether: tether mirror status will not answer: {err:#}"),
+        }
+        mirror
+    }
+
+    pub fn connected(&self, link: Option<Arc<Link>>) {
+        *self.link.lock().unwrap() = link;
+    }
+
+    /// Answers the hub's hello as the laptop joins: what the copies here
+    /// hold when the mirror is on, nothing when it is off, and an error
+    /// when the homes differ, since every path is mirrored as it is.
+    pub fn hello(&self, home: &str) -> Ack {
+        let (joined, ack) = match hello(home) {
+            Ok(Some(holding)) => (
+                Joined::On,
+                Ack {
+                    holding: Some(holding),
+                    ..Ack::ok()
+                },
+            ),
+            Ok(None) => (Joined::Off(OFF.into()), Ack::ok()),
+            Err(err) => {
+                let reason = format!("{err:#}");
+                (Joined::Off(reason.clone()), Ack::error(reason))
+            }
+        };
+        *self.joined.lock().unwrap() = joined;
+        ack
+    }
+
+    /// Writes a piece of `source`'s bundle into its spool.
+    pub fn piece(&self, source: &str, offset: u64, data: &[u8]) -> Ack {
+        // Checked here as well as in apply, so a server cannot fill this
+        // disk with pieces while the mirror is off.
+        if !self.on() {
+            return Ack::error(OFF_HERE);
+        }
+        let lock = self.lock(source);
+        let _held = lock.lock().unwrap();
+        match spool(source, offset, data) {
+            Ok(()) => Ack::ok(),
+            Err(err) => Ack::error(format!("{err:#}")),
+        }
+    }
+
+    fn on(&self) -> bool {
+        matches!(*self.joined.lock().unwrap(), Joined::On)
+    }
+
+    /// Makes the copy of `repo` match the server's, unbundling `bundle`
+    /// spooled bytes first.
+    pub fn apply(&self, repo: &Repo, bundle: u64) -> Ack {
+        if !self.on() {
+            return Ack::error(OFF_HERE);
+        }
+        let lock = self.lock(&repo.source);
+        let _held = lock.lock().unwrap();
+        match apply(repo, bundle) {
+            Ok(trees) => {
+                self.trees
+                    .lock()
+                    .unwrap()
+                    .insert(repo.source.clone(), trees.clone());
+                Ack { trees, ..Ack::ok() }
+            }
+            Err(err) => Ack::error(format!("{err:#}")),
+        }
+    }
+
+    fn lock(&self, source: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.locks.lock().unwrap();
+        Arc::clone(locks.entry(source.to_owned()).or_default())
+    }
+
+    /// Answers one `tether mirror status`.
+    fn answer(&self, stream: UnixStream) {
+        let Ok(mut writer) = stream.try_clone() else {
+            return;
+        };
+        let mut line = String::new();
+        if BufReader::new(stream).read_line(&mut line).is_err() {
+            return;
+        }
+        let ack = match serde_json::from_str::<Request>(&line) {
+            Ok(Request::MirrorStatus) => self.report(),
+            Ok(_) => Ack::error("tether connect answers only mirror status here"),
+            Err(err) => Ack::error(format!("bad request: {err}")),
+        };
+        let _ = writeln!(writer, "{}", serde_json::to_string(&ack).unwrap());
+    }
+
+    /// The hub's view while connected, which knows how far behind each
+    /// tree is; else each tree as last applied here.
+    fn report(&self) -> Ack {
+        let link = self.link.lock().unwrap().clone();
+        if let Some(ack) = link.and_then(|link| link.request(Request::MirrorStatus).ok()) {
+            return ack;
+        }
+        match &*self.joined.lock().unwrap() {
+            Joined::Off(reason) => Ack::error(reason.clone()),
+            Joined::NotYet => match Settings::load() {
+                Ok(settings) if !settings.enabled => Ack::error(OFF),
+                Ok(_) => {
+                    Ack::error("the server has not started the mirror since tether connect did")
+                }
+                Err(err) => Ack::error(format!("{err:#}")),
+            },
+            Joined::On => Ack {
+                trees: self
+                    .trees
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .flatten()
+                    .cloned()
+                    .collect(),
+                ..Ack::ok()
+            },
+        }
+    }
+}
+
+/// Binds the socket `tether mirror status` asks on, or `None` when
+/// another `tether connect` holds it.
+fn listen() -> Result<Option<UnixListener>> {
+    let path = socket_path()?;
+    if UnixStream::connect(&path).is_ok() {
+        return Ok(None);
+    }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
+    }
+    // Left by a connect that did not exit cleanly.
+    let _ = fs::remove_file(&path);
+    let listener = UnixListener::bind(&path)
+        .with_context(|| format!("could not listen on {}", path.display()))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    Ok(Some(listener))
+}
+
+/// What the copies here hold, `None` when the mirror is off here.
+fn hello(home: &str) -> Result<Option<Vec<Have>>> {
+    if !Settings::load()?.enabled {
+        return Ok(None);
+    }
+    let mine = std::env::var("HOME").context("HOME is not set on this laptop")?;
+    if mine != home {
+        bail!(
+            "the server's home is {home} and this laptop's is {mine}; the mirror needs them the same, since each tree goes to the same path"
+        );
+    }
+    let repos = repos_dir()?;
+    let entries = match fs::read_dir(&repos) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(Some(Vec::new()));
+        }
+        result => result.with_context(|| format!("could not read {}", repos.display()))?,
+    };
+    // A copy that cannot be read is left out, so the server sends it whole.
+    let have = entries
+        .flatten()
+        .filter_map(|entry| {
+            let dir = entry.path();
+            let source = run(git_in(&dir).args(["config", "tether.source"])).ok()?;
+            Some(Have {
+                source: source.trim_end().to_owned(),
+                oids: tips(&dir).ok()?,
+            })
+        })
+        .collect();
+    Ok(Some(have))
+}
+
+/// The mirror's data: the repositories, and the bundles on their way.
+fn data_dir() -> Result<PathBuf> {
+    Ok(config::state_dir()?.join("mirror"))
+}
+
+fn repos_dir() -> Result<PathBuf> {
+    Ok(data_dir()?.join("repos"))
+}
+
+/// The name of the copy of `source` and of its spool: a hash of the
+/// server's path, which may hold anything a file name cannot.
+fn id(source: &str) -> String {
+    crate::protocol::hex(&blake3::hash(source.as_bytes()).as_bytes()[..8])
+}
+
+fn repo_dir(source: &str) -> Result<PathBuf> {
+    Ok(repos_dir()?.join(format!("{}.git", id(source))))
+}
+
+fn spool_path(source: &str) -> Result<PathBuf> {
+    Ok(data_dir()?
+        .join("spool")
+        .join(format!("{}.bundle", id(source))))
+}
+
+/// Whether this laptop is the one in charge, as after a takeover, when the
+/// server's changes must not touch its trees.
+fn is_writer() -> bool {
+    data_dir().is_ok_and(|dir| dir.join("writer").exists())
+}
+
+fn spool(source: &str, offset: u64, data: &[u8]) -> Result<()> {
+    let path = spool_path(source)?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
+    }
+    let mut file = if offset == 0 {
+        fs::File::create(&path)
+    } else {
+        fs::File::options().append(true).open(&path)
+    }
+    .with_context(|| format!("could not open {}", path.display()))?;
+    let len = file.metadata()?.len();
+    if len != offset {
+        bail!("a piece of the bundle arrived at {offset} bytes, with {len} spooled");
+    }
+    file.write_all(data)
+        .with_context(|| format!("could not write {}", path.display()))
+}
+
+/// The commits the copy at `dir` has, by its branches and its trees' HEADs.
+fn tips(dir: &Path) -> Result<Vec<String>> {
+    let mut oids: BTreeSet<String> = branches(dir)?.into_iter().map(|b| b.oid).collect();
+    oids.extend(worktrees(dir)?.into_iter().map(|tree| tree.oid));
+    oids.extend(refs(dir, "refs/remotes")?.into_iter().map(|r| r.oid));
+    Ok(oids.into_iter().collect())
+}
+
+/// A worktree of a copy, as `git worktree list` gives it.
+struct Worktree {
+    path: PathBuf,
+    oid: String,
+    branch: Option<String>,
+}
+
+fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
+    let out = run(git_in(dir).args(["worktree", "list", "--porcelain", "-z"]))?;
+    let mut trees = Vec::new();
+    // Records end with an empty field; the bare repository's own is skipped.
+    for record in out.split("\0\0") {
+        let mut tree = Worktree {
+            path: PathBuf::new(),
+            oid: String::new(),
+            branch: None,
+        };
+        let mut bare = false;
+        for field in record.split('\0') {
+            if let Some(path) = field.strip_prefix("worktree ") {
+                tree.path = PathBuf::from(path);
+            } else if let Some(oid) = field.strip_prefix("HEAD ") {
+                oid.clone_into(&mut tree.oid);
+            } else if let Some(branch) = field.strip_prefix("branch refs/heads/") {
+                tree.branch = Some(branch.to_owned());
+            } else if field == "bare" {
+                bare = true;
+            }
+        }
+        if !bare && !tree.path.as_os_str().is_empty() {
+            trees.push(tree);
+        }
+    }
+    Ok(trees)
+}
+
+/// Makes the copy of `repo` match it, and says how each tree stands.
+fn apply(repo: &Repo, bundle: u64) -> Result<Vec<TreeStatus>> {
+    let dir = repo_dir(&repo.source)?;
+    if !dir.exists() {
+        fs::create_dir_all(repos_dir()?)?;
+        // Made aside and moved into place, so a copy that is there is whole.
+        let new = dir.with_extension("new");
+        let _ = fs::remove_dir_all(&new);
+        let mut init = git();
+        init.args(["init", "--quiet", "--bare"]).arg(&new);
+        run(&mut init)?;
+        run(git_in(&new).args(["config", "tether.source", &repo.source]))?;
+        fs::rename(&new, &dir)?;
+    }
+    if bundle > 0 {
+        let spool = spool_path(&repo.source)?;
+        let len = fs::metadata(&spool).map(|meta| meta.len()).unwrap_or(0);
+        if len != bundle {
+            bail!("the bundle has {len} of its {bundle} bytes here");
+        }
+        // Objects only, written no refs, as a fetch would refuse to move a
+        // branch a worktree has checked out; the refs are set below.
+        run(git_in(&dir).args(["bundle", "unbundle"]).arg(&spool))?;
+        let _ = fs::remove_file(&spool);
+    }
+    // As they were before the branches move, so a tree whose branch moved
+    // is seen to have moved.
+    let before = worktrees(&dir)?;
+    set_branches(&dir, repo)?;
+    set_remotes(&dir, &repo.remotes)?;
+
+    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+    let writer = is_writer();
+    let trees = repo
+        .trees
+        .iter()
+        .map(|tree| {
+            let state = match place(&dir, tree, &before, &home, writer) {
+                Ok(()) => TreeState::InStep,
+                Err(Placed::Refused(reason)) => TreeState::Refused(reason),
+                Err(Placed::Failed(err)) => TreeState::Failed(format!("{err:#}")),
+            };
+            TreeStatus::of(tree, state)
+        })
+        .collect();
+    // A tree gone from the server goes here too, unless this laptop is in
+    // charge; every worktree of the copy is one tether made.
+    if !writer {
+        for gone in before
+            .iter()
+            .filter(|tree| !repo.trees.iter().any(|t| Path::new(&t.path) == tree.path))
+        {
+            let mut remove = git_in(&dir);
+            remove
+                .args(["worktree", "remove", "--force"])
+                .arg(&gone.path);
+            if let Err(err) = run(&mut remove) {
+                eprintln!("tether: could not remove {}: {err:#}", gone.path.display());
+            }
+        }
+    }
+    run(git_in(&dir).args(["worktree", "prune"]))?;
+    Ok(trees)
+}
+
+/// Sets every branch, its upstream and its upstream's tracking ref, as the
+/// server has them.
+fn set_branches(dir: &Path, repo: &Repo) -> Result<()> {
+    let here = branches(dir)?;
+    let mut updates = String::new();
+    for branch in &repo.branches {
+        if !here
+            .iter()
+            .any(|b| b.name == branch.name && b.oid == branch.oid)
+        {
+            updates.push_str(&format!(
+                "update refs/heads/{} {}\n",
+                branch.name, branch.oid
+            ));
+        }
+    }
+    for gone in here
+        .iter()
+        .filter(|b| !repo.branches.iter().any(|branch| branch.name == b.name))
+    {
+        updates.push_str(&format!("delete refs/heads/{}\n", gone.name));
+        let _ = run(git_in(dir).args([
+            "config",
+            "--remove-section",
+            &format!("branch.{}", gone.name),
+        ]));
+    }
+    let tracked = refs(dir, "refs/remotes")?;
+    for wanted in repo.tracking.iter().filter(|r| !tracked.contains(r)) {
+        updates.push_str(&format!("update {} {}\n", wanted.name, wanted.oid));
+    }
+    for gone in tracked
+        .iter()
+        .filter(|r| !repo.tracking.iter().any(|w| w.name == r.name))
+    {
+        updates.push_str(&format!("delete {}\n", gone.name));
+    }
+    if !updates.is_empty() {
+        run_with(
+            git_in(dir).args(["update-ref", "--stdin"]),
+            updates.as_bytes(),
+        )?;
+    }
+    for branch in &repo.branches {
+        let had = here
+            .iter()
+            .find(|b| b.name == branch.name)
+            .and_then(|b| b.upstream.as_ref());
+        if had == branch.upstream.as_ref() {
+            continue;
+        }
+        let section = format!("branch.{}", branch.name);
+        let _ = run(git_in(dir).args(["config", "--remove-section", &section]));
+        if let Some(upstream) = &branch.upstream {
+            run(git_in(dir).args(["config", &format!("{section}.remote"), &upstream.remote]))?;
+            run(git_in(dir).args(["config", &format!("{section}.merge"), &upstream.merge]))?;
+        }
+    }
+    Ok(())
+}
+
+/// Sets every remote's URL and refspecs as the server has them, so a push
+/// from here goes where it would from there.
+fn set_remotes(dir: &Path, wanted: &[Remote]) -> Result<()> {
+    let here = remotes(dir)?;
+    for remote in &here {
+        if !wanted.contains(remote) {
+            run(git_in(dir).args([
+                "config",
+                "--remove-section",
+                &format!("remote.{}", remote.name),
+            ]))?;
+        }
+    }
+    for remote in wanted.iter().filter(|remote| !here.contains(remote)) {
+        let section = format!("remote.{}", remote.name);
+        run(git_in(dir).args(["config", &format!("{section}.url"), &remote.url]))?;
+        for fetch in &remote.fetch {
+            run(git_in(dir).args(["config", "--add", &format!("{section}.fetch"), fetch]))?;
+        }
+    }
+    Ok(())
+}
+
+/// Why a tree was not put in place.
+enum Placed {
+    /// Its path is not tether's to write.
+    Refused(String),
+    Failed(anyhow::Error),
+}
+
+impl From<anyhow::Error> for Placed {
+    fn from(err: anyhow::Error) -> Placed {
+        Placed::Failed(err)
+    }
+}
+
+/// Puts `tree` in place: adds it when its path is free, moves its HEAD
+/// and index when tether made it, and refuses anything else there.
+fn place(
+    dir: &Path,
+    tree: &Tree,
+    before: &[Worktree],
+    home: &Path,
+    writer: bool,
+) -> Result<(), Placed> {
+    let path = Path::new(&tree.path);
+    let plain = path
+        .components()
+        .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
+    if !path.is_absolute() || !plain || !path.starts_with(home) || path == home {
+        return Err(Placed::Refused(
+            "not a plain path inside this laptop's home".into(),
+        ));
+    }
+    match made_by(path)? {
+        Made::Nothing => add(dir, tree)?,
+        Made::Copy(copy) if copy == dir => {
+            let was = before.iter().find(|wt| wt.path == path);
+            if was.is_some_and(|wt| wt.branch == tree.branch && wt.oid == tree.oid) {
+                return Ok(());
+            }
+            let mut head = git();
+            head.arg("-C").arg(path);
+            match &tree.branch {
+                Some(branch) => {
+                    head.args(["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])
+                }
+                None => head.args(["update-ref", "--no-deref", "HEAD", &tree.oid]),
+            };
+            run(&mut head)?;
+            if was.is_none_or(|wt| wt.oid != tree.oid) {
+                // The index only: the server's working files come apart.
+                let mut index = git();
+                index
+                    .arg("-C")
+                    .arg(path)
+                    .args(["read-tree", "--reset", "HEAD"]);
+                run(&mut index)?;
+            }
+        }
+        // A tree of another repository on the server at this path before,
+        // whose copy goes first.
+        Made::Copy(other) => {
+            if writer {
+                return Err(Placed::Refused(
+                    "this laptop is in charge, and a tree of another repository is here".into(),
+                ));
+            }
+            let mut remove = git_in(&other);
+            remove.args(["worktree", "remove", "--force"]).arg(path);
+            run(&mut remove)?;
+            add(dir, tree)?;
+        }
+        Made::Elsewhere => {
+            return Err(Placed::Refused(
+                "a folder tether did not make is at this path; move it to mirror the tree".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What is at a tree's path.
+enum Made {
+    /// Nothing, or an empty folder.
+    Nothing,
+    /// A worktree of the copy whose git directory this is.
+    Copy(PathBuf),
+    /// Anything else, which is the user's.
+    Elsewhere,
+}
+
+fn made_by(path: &Path) -> Result<Made> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Made::Nothing),
+        result => result.with_context(|| format!("could not look at {}", path.display()))?,
+    };
+    if !meta.is_dir() {
+        return Ok(Made::Elsewhere);
+    }
+    if fs::read_dir(path)?.next().is_none() {
+        return Ok(Made::Nothing);
+    }
+    let Ok(link) = fs::read_to_string(path.join(".git")) else {
+        return Ok(Made::Elsewhere);
+    };
+    let Some(admin) = link.trim_end().strip_prefix("gitdir: ") else {
+        return Ok(Made::Elsewhere);
+    };
+    // git writes it relative to the tree when worktree.useRelativePaths is set.
+    let Ok(admin) = path.join(admin).canonicalize() else {
+        return Ok(Made::Elsewhere);
+    };
+    let Ok(repos) = repos_dir()?.canonicalize() else {
+        return Ok(Made::Elsewhere);
+    };
+    match admin
+        .strip_prefix(&repos)
+        .ok()
+        .and_then(|rest| rest.components().next())
+    {
+        Some(Component::Normal(copy)) => Ok(Made::Copy(repos_dir()?.join(copy))),
+        _ => Ok(Made::Elsewhere),
+    }
+}
+
+/// Adds `tree` as a worktree of the copy, checking its files out once.
+fn add(dir: &Path, tree: &Tree) -> Result<()> {
+    let path = Path::new(&tree.path);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
+    }
+    let mut add = git_in(dir);
+    // Forced, as the branch may still be checked out in a tree whose HEAD
+    // moves off it later in this same update.
+    add.args(["worktree", "add", "--quiet", "--force"]);
+    match &tree.branch {
+        Some(branch) => add.arg(path).arg(branch),
+        None => add.arg("--detach").arg(path).arg(&tree.oid),
+    };
+    run(&mut add)?;
+    Ok(())
+}

@@ -19,6 +19,7 @@ use crate::clipboard::Clipboard;
 use crate::config::Settings;
 use crate::laptop;
 use crate::link::{self, Link};
+use crate::mirror::laptop::Mirror;
 use crate::state::{self, State};
 
 /// A connection that stayed up this long was healthy, so the next drop starts
@@ -39,6 +40,7 @@ pub fn connect(host: Option<String>) -> Result<()> {
     // For the life of the process, across connections, so a copy made while
     // reconnecting is still seen, and kept here.
     let clipboard = Clipboard::start(me.clone());
+    let mirror = Mirror::start();
     #[cfg(target_os = "linux")]
     match crate::screenshots::folder(settings.screenshots.clone()) {
         Ok(dir) => crate::screenshots::watch(Arc::clone(&clipboard), dir),
@@ -63,7 +65,13 @@ pub fn connect(host: Option<String>) -> Result<()> {
         state.connected_since = None;
         state::write(&state);
         let started = Instant::now();
-        let status = session(&settings, relay.then_some(me.as_str()), &state, &clipboard)?;
+        let status = session(
+            &settings,
+            relay.then_some(me.as_str()),
+            &state,
+            &clipboard,
+            &mirror,
+        )?;
         state.connected_since = None;
         state::write(&state);
         if relay && status.code() == Some(NOT_FOUND) {
@@ -96,6 +104,7 @@ fn session(
     relay: Option<&str>,
     state: &State,
     clipboard: &Arc<Clipboard>,
+    mirror: &Arc<Mirror>,
 ) -> Result<ExitStatus> {
     let mut cmd = match relay {
         // A non-interactive SSH session often lacks the PATH entries
@@ -162,7 +171,7 @@ fn session(
     };
 
     if relay.is_some() {
-        serve(&mut child, settings, said_hello, clipboard);
+        serve(&mut child, settings, said_hello, clipboard, mirror);
     } else {
         drop(said_hello);
     }
@@ -181,6 +190,7 @@ fn serve(
     settings: &Settings,
     said_hello: Sender<Option<String>>,
     clipboard: &Arc<Clipboard>,
+    mirror: &Arc<Mirror>,
 ) {
     let mut to_server = child.stdin.take().unwrap();
     let mut from_server = BufReader::new(child.stdout.take().unwrap());
@@ -209,11 +219,13 @@ fn serve(
     let settings = settings.clone();
     let link = Link::start("laptop", to_server);
     clipboard.connected(Some(Arc::clone(&link)));
-    let serving = Arc::clone(clipboard);
+    mirror.connected(Some(Arc::clone(&link)));
+    let (serving, mirroring) = (Arc::clone(clipboard), Arc::clone(mirror));
     link.serve(from_server, move |request| {
-        laptop::handle(request, &settings, &serving)
+        laptop::handle(request, &settings, &serving, &mirroring)
     });
     clipboard.connected(None);
+    mirror.connected(None);
 }
 
 /// Makes a signal that ends connect (Ctrl-C, a closed terminal, kill, the

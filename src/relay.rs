@@ -140,7 +140,7 @@ fn forward(to_laptop: Option<&Arc<Link>>, upgrade: Option<&str>, request: Reques
 
 /// Sends one request to the hub and returns every answer it gives, which is
 /// none when no laptop is connected or no hub is running.
-fn answers(request: &Request) -> Result<Vec<Ack>> {
+pub fn answers(request: &Request) -> Result<Vec<Ack>> {
     let path = hub::socket_path()?;
     let Some(stream) = hub::connect(&path)? else {
         return Ok(Vec::new());
