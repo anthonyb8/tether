@@ -85,6 +85,18 @@ pub enum Request {
     /// at `path` with the BLAKE3 `hash` of its bytes, or after
     /// [`Request::timeout`], so `bench` can time a save reaching a laptop.
     MirrorProbe { path: String, hash: Hash },
+    /// Files written or removed in `folder` on the server, a folder of the
+    /// tree at `tree`'s own outside it, such as its Claude transcripts or
+    /// its keel run, which the laptop makes its copy match while it holds
+    /// the tree as a worktree of the copy of `repo`. A folder is named
+    /// after its tree, so the laptop writes only into one named after a
+    /// tree it holds; answered with [`Ack::lengths`].
+    MirrorFolder {
+        repo: String,
+        tree: String,
+        folder: String,
+        changes: Vec<Change>,
+    },
 }
 
 /// A BLAKE3 hash, which names an image's bytes wherever they are kept.
@@ -122,7 +134,7 @@ impl Request {
             // Counts the commits each tree is behind, with git.
             Request::MirrorStatus => Duration::from_secs(10),
             // Up to a file's 32 MiB, at a slow link's 1 MB/s.
-            Request::MirrorFiles { .. } => Duration::from_secs(120),
+            Request::MirrorFiles { .. } | Request::MirrorFolder { .. } => Duration::from_secs(120),
             // A save's budget is 2 s; this long means it is not coming.
             Request::MirrorProbe { .. } => Duration::from_secs(5),
         }
@@ -139,7 +151,8 @@ impl Request {
             | Request::MirrorHello { .. }
             | Request::MirrorPiece { .. }
             | Request::Mirror { .. }
-            | Request::MirrorFiles { .. } => Stream::Bulk,
+            | Request::MirrorFiles { .. }
+            | Request::MirrorFolder { .. } => Stream::Bulk,
             _ => Stream::Control,
         }
     }
@@ -162,6 +175,7 @@ impl Request {
                 | Request::MirrorStatus
                 | Request::MirrorFiles { .. }
                 | Request::MirrorProbe { .. }
+                | Request::MirrorFolder { .. }
         )
     }
 }
@@ -180,6 +194,24 @@ pub enum Change {
     Link { path: String, target: String },
     /// A file or link no longer in the tree.
     Removed { path: String },
+    /// Bytes added to a file that only grows, zstd-compressed, to go at
+    /// `offset`: applied only when the laptop's copy is that long, so it
+    /// never lands in the wrong place, and otherwise named in
+    /// [`Ack::lengths`] with the length the copy has. Empty, it asks
+    /// whether the copy is that long.
+    Append {
+        path: String,
+        offset: u64,
+        data: Blob,
+    },
+}
+
+/// A file the laptop did not append to, as its copy is `len` bytes long, 0
+/// when there is none, rather than the offset the bytes were for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Length {
+    pub path: String,
+    pub len: u64,
 }
 
 /// An item copied on one machine, on its way to the others.
@@ -294,6 +326,9 @@ pub struct Ack {
     /// leaves out.
     pub mirror_cpu_us: Option<u64>,
     pub mirror_bytes: Option<u64>,
+    /// For a mirror folder request: each append that did not apply, as the
+    /// laptop's copy had another length, so the hub sends from there.
+    pub lengths: Vec<Length>,
 }
 
 /// A repository on the server, whole, as the mirror sends it.

@@ -20,8 +20,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::wire::{
-    self, Ack, Change, Have, Message, Ref, Remote, Repo, Request, Tree, TreeState, TreeStatus,
-    Upstream,
+    self, Ack, Change, Have, Length, Message, Ref, Remote, Repo, Request, Tree, TreeState,
+    TreeStatus, Upstream,
 };
 use common::{Sandbox, copy_on_server, stdout};
 
@@ -623,7 +623,10 @@ fn pack(bytes: &[u8]) -> Vec<u8> {
 /// A file's path in a change.
 fn changed(change: &Change) -> &str {
     match change {
-        Change::File { path, .. } | Change::Link { path, .. } | Change::Removed { path } => path,
+        Change::File { path, .. }
+        | Change::Link { path, .. }
+        | Change::Removed { path }
+        | Change::Append { path, .. } => path,
     }
 }
 
@@ -1067,6 +1070,492 @@ fn files_whose_paths_or_link_targets_pass_a_message_cross_in_several_batches() {
 
     let status = stdout(&sandbox.run(&["mirror", "status"]));
     assert!(!status.contains("may be missing"), "{status}");
+}
+
+/// The name Claude and keel give a tree's folders.
+fn key(tree: &Path) -> String {
+    tree.to_str().unwrap().replace(['/', '.'], "-")
+}
+
+/// The tree's Claude transcripts, keel run and keel archive on this machine.
+fn transcripts(sandbox: &Sandbox, tree: &Path) -> PathBuf {
+    sandbox.dir.join(".claude/projects").join(key(tree))
+}
+
+fn run_folder(sandbox: &Sandbox, tree: &Path) -> PathBuf {
+    sandbox.dir.join(".local/state/keel/runs").join(key(tree))
+}
+
+fn archive(sandbox: &Sandbox, tree: &Path) -> PathBuf {
+    sandbox
+        .dir
+        .join(".local/state/keel/runs/archive")
+        .join(key(tree))
+}
+
+/// Appends `text` to the file at `path`, as Claude adds a line.
+fn append(path: &Path, text: &str) {
+    fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+}
+
+/// A tree's folders as the fake laptop holds them, by their paths, with
+/// each change applied as the real laptop applies it.
+#[derive(Default)]
+struct Copies(std::collections::BTreeMap<PathBuf, Vec<u8>>);
+
+impl Copies {
+    /// Applies `changes` in `folder`, and returns each append that found
+    /// its copy at another length.
+    fn apply(&mut self, folder: &Path, changes: &[Change]) -> Vec<Length> {
+        let mut lengths = Vec::new();
+        for change in changes {
+            let at = folder.join(changed(change));
+            match change {
+                Change::File { data, .. } => {
+                    self.0.insert(at, unpack(data));
+                }
+                Change::Removed { .. } => {
+                    self.0.remove(&at);
+                }
+                Change::Append { path, offset, data } => {
+                    let len = self.0.get(&at).map_or(0, |bytes| bytes.len() as u64);
+                    if len != *offset {
+                        lengths.push(Length {
+                            path: path.clone(),
+                            len,
+                        });
+                        continue;
+                    }
+                    self.0.entry(at).or_default().extend(unpack(data));
+                }
+                Change::Link { .. } => panic!("a link in a folder: {change:?}"),
+            }
+        }
+        lengths
+    }
+
+    fn get(&self, path: &Path) -> Option<&[u8]> {
+        self.0.get(path).map(Vec::as_slice)
+    }
+}
+
+impl Laptop {
+    /// Reads the next batch of a tree's folder's changes, without acking
+    /// it.
+    fn folder_batch(&mut self, within: Duration) -> (u64, PathBuf, Vec<Change>) {
+        match self.next(within) {
+            (
+                id,
+                Request::MirrorFolder {
+                    folder, changes, ..
+                },
+            ) => (id, PathBuf::from(folder), changes),
+            (_, other) => panic!("expected a folder's changes, got {other:?}"),
+        }
+    }
+
+    /// Takes batches of folders' changes into `copies` until `done` says
+    /// they hold what is wanted, and returns every change taken.
+    fn take_until(
+        &mut self,
+        copies: &mut Copies,
+        within: Duration,
+        done: &dyn Fn(&Copies) -> bool,
+    ) -> Vec<Change> {
+        let deadline = Instant::now() + within;
+        let mut taken = Vec::new();
+        while !done(copies) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (id, folder, changes) = self.folder_batch(left);
+            let lengths = copies.apply(&folder, &changes);
+            self.ack(
+                id,
+                Ack {
+                    lengths,
+                    ..Ack::default()
+                },
+            );
+            taken.extend(changes);
+        }
+        taken
+    }
+
+    /// Takes batches of folders' changes into `copies` until none comes
+    /// for a while, as a folder made is both listed and watched, so a file
+    /// written in it as it is made may cross twice; returns every change
+    /// taken.
+    fn settle(&mut self, copies: &mut Copies) -> Vec<Change> {
+        let mut taken = Vec::new();
+        while let Ok((id, request)) = self.from_relay.recv_timeout(Duration::from_millis(700)) {
+            let Request::MirrorFolder {
+                folder, changes, ..
+            } = request
+            else {
+                panic!("expected a folder's changes, got {request:?}");
+            };
+            let lengths = copies.apply(Path::new(&folder), &changes);
+            self.ack(
+                id,
+                Ack {
+                    lengths,
+                    ..Ack::default()
+                },
+            );
+            taken.extend(changes);
+        }
+        taken
+    }
+}
+
+/// Whether `copies` holds the file at `path` byte for byte.
+fn holds(copies: &Copies, path: &Path) -> bool {
+    fs::read(path)
+        .ok()
+        .is_some_and(|bytes| copies.get(path) == Some(bytes.as_slice()))
+}
+
+#[test]
+fn a_transcript_reaches_the_laptop_and_each_reply_sends_only_the_lines_added() {
+    let (sandbox, one, mut laptop) = server_with_a_mirrored_tree("mirror-transcript");
+    let folder = transcripts(&sandbox, &one);
+    let session = folder.join("5eb6a744.jsonl");
+    let mut copies = Copies::default();
+
+    // A first session, in a folder the tree did not have.
+    fs::create_dir_all(&folder).unwrap();
+    append(&session, "{\"type\":\"user\"}\n");
+    let started = Instant::now();
+    laptop.take_until(&mut copies, Duration::from_secs(2), &|c| holds(c, &session));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    laptop.settle(&mut copies);
+
+    // A reply carries only its own line, at the length the copy has.
+    let before = fs::metadata(&session).unwrap().len();
+    append(&session, "{\"type\":\"assistant\"}\n");
+    let taken = laptop.take_until(&mut copies, Duration::from_secs(2), &|c| holds(c, &session));
+    let [Change::Append { path, offset, data }] = taken.as_slice() else {
+        panic!("{taken:?}");
+    };
+    assert_eq!((path.as_str(), *offset), ("5eb6a744.jsonl", before));
+    assert_eq!(unpack(data), b"{\"type\":\"assistant\"}\n");
+
+    // A line half written waits for its end.
+    append(&session, "{\"type\":");
+    assert!(laptop.hears_nothing(Duration::from_secs(1)));
+    append(&session, "\"user\"}\n");
+    laptop.take_until(&mut copies, Duration::from_secs(2), &|c| holds(c, &session));
+
+    // The rest of the session folder: a subagent's transcript, and its
+    // metadata and tool results whole.
+    let subagents = folder.join("5eb6a744/subagents");
+    fs::create_dir_all(&subagents).unwrap();
+    let agent = subagents.join("agent-a1.jsonl");
+    append(&agent, "{\"agent\":1}\n");
+    let meta = subagents.join("agent-a1.meta.json");
+    fs::write(&meta, "{\"agentType\":\"Explore\"}").unwrap();
+    let results = folder.join("5eb6a744/tool-results");
+    fs::create_dir_all(&results).unwrap();
+    let result = results.join("toolu_01.txt");
+    fs::write(&result, "a long tool result").unwrap();
+    laptop.take_until(&mut copies, Duration::from_secs(2), &|c| {
+        [&agent, &meta, &result].iter().all(|path| holds(c, path))
+    });
+    append(&agent, "{\"agent\":2}\n");
+    let taken = laptop.take_until(&mut copies, Duration::from_secs(2), &|c| holds(c, &agent));
+    assert!(
+        taken
+            .iter()
+            .all(|change| matches!(change, Change::Append { .. })),
+        "{taken:?}"
+    );
+
+    // Renamed over, it is new whatever the copy holds, so it goes whole,
+    // though it is longer than the copy, which it does not start with.
+    let replaced = folder.join("replacement");
+    let longer = "{\"compacted\":true,\"summary\":\"the conversation so far, in short\"}\n";
+    assert!(longer.len() as u64 > fs::metadata(&session).unwrap().len());
+    fs::write(&replaced, longer).unwrap();
+    fs::rename(&replaced, &session).unwrap();
+    let taken = laptop.take_until(&mut copies, Duration::from_secs(2), &|c| holds(c, &session));
+    assert!(
+        taken.iter().any(|change| matches!(
+            change,
+            Change::File { path, .. } if path == "5eb6a744.jsonl"
+        )),
+        "{taken:?}"
+    );
+
+    // Rewritten shorter in place, the copy is longer than the file, so it
+    // goes whole too.
+    fs::write(&session, "{\"cleared\":true}\n").unwrap();
+    laptop.take_until(&mut copies, Duration::from_secs(2), &|c| holds(c, &session));
+
+    // A transcript of a tree that is not mirrored never crosses.
+    let other = sandbox.dir.join(".claude/projects/-home-someone-else");
+    fs::create_dir_all(&other).unwrap();
+    append(&other.join("1.jsonl"), "{}\n");
+    assert!(laptop.hears_nothing(Duration::from_secs(1)));
+}
+
+#[test]
+fn a_copy_of_another_length_is_sent_the_bytes_it_lacks_and_a_large_one_goes_in_pieces() {
+    let (sandbox, one, mut laptop) = server_with_a_mirrored_tree("mirror-lengths");
+    let folder = transcripts(&sandbox, &one);
+    fs::create_dir_all(&folder).unwrap();
+    let session = folder.join("s.jsonl");
+    append(&session, "{\"n\":1}\n{\"n\":2}\n");
+    let mut copies = Copies::default();
+    laptop.take_until(&mut copies, Duration::from_secs(2), &|c| holds(c, &session));
+    laptop.settle(&mut copies);
+
+    // The copy lost its last line, as a laptop whose disk was restored: the
+    // append is refused, and the bytes it lacks follow from the length it
+    // has, not the whole file.
+    copies.0.get_mut(&session).unwrap().truncate(8);
+    append(&session, "{\"n\":3}\n");
+    let taken = laptop.take_until(&mut copies, Duration::from_secs(2), &|c| holds(c, &session));
+    let [
+        Change::Append { offset: 16, .. },
+        Change::Append {
+            offset: 8, data, ..
+        },
+    ] = taken.as_slice()
+    else {
+        panic!("{taken:?}");
+    };
+    assert_eq!(unpack(data), b"{\"n\":2}\n{\"n\":3}\n");
+
+    // Many MB of lines, as a long session's transcript, crossing in
+    // pieces each far under a message, and whole lines in each.
+    let mut noise = Vec::new();
+    fs::File::open("/dev/urandom")
+        .unwrap()
+        .take(12 * 1024 * 1024)
+        .read_to_end(&mut noise)
+        .unwrap();
+    let mut lines = String::new();
+    for chunk in noise.chunks(1024) {
+        lines.push_str(&format!("{:?}\n", chunk));
+    }
+    let large = folder.join("large.jsonl");
+    let staged = sandbox.dir.join("large.jsonl");
+    fs::write(&staged, &lines).unwrap();
+    fs::rename(&staged, &large).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut pieces = 0;
+    while !holds(&copies, &large) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let (id, at, changes) = laptop.folder_batch(left);
+        let size: usize = changes
+            .iter()
+            .map(|change| match change {
+                Change::File { data, .. } | Change::Append { data, .. } => data.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(size < MAX_MESSAGE, "{size}");
+        for change in &changes {
+            if let Change::File { data, .. } | Change::Append { data, .. } = change
+                && changed(change) == "large.jsonl"
+            {
+                pieces += 1;
+                assert!(unpack(data).ends_with(b"\n"));
+            }
+        }
+        let lengths = copies.apply(&at, &changes);
+        laptop.ack(
+            id,
+            Ack {
+                lengths,
+                ..Ack::default()
+            },
+        );
+    }
+    assert!(pieces > 1, "{pieces}");
+}
+
+#[test]
+fn a_laptops_first_copy_of_a_folder_carries_the_last_weeks_files_and_older_ones_once_they_change() {
+    let sandbox = server("mirror-first-copy");
+    let src = repo(&sandbox);
+    let one = tree(&sandbox, "1");
+    add_tree(&sandbox, &src, &one, Some("feature"));
+    let copy = bare(&sandbox);
+    let folder = transcripts(&sandbox, &one);
+    fs::create_dir_all(&folder).unwrap();
+    let (recent, old) = (folder.join("recent.jsonl"), folder.join("old.jsonl"));
+    append(&recent, "{\"recent\":true}\n");
+    append(&old, "{\"old\":true}\n");
+    let touched = Command::new("touch")
+        .args(["-d", "8 days ago"])
+        .arg(&old)
+        .status()
+        .unwrap();
+    assert!(touched.success());
+
+    let mut laptop = Laptop::start(&sandbox);
+    laptop.hello(&sandbox, Some(Vec::new()));
+    laptop.update(&sandbox, &copy, Duration::from_secs(5));
+    let mut copies = Copies::default();
+    // The hub knows nothing of what the laptop holds, so it asks first,
+    // with an empty append at the file's length.
+    let (id, _, changes) = laptop.folder_batch(Duration::from_secs(5));
+    let [Change::Append { path, offset, data }] = changes.as_slice() else {
+        panic!("{changes:?}");
+    };
+    assert_eq!(
+        (path.as_str(), *offset),
+        ("recent.jsonl", fs::metadata(&recent).unwrap().len())
+    );
+    assert_eq!(unpack(data), b"");
+    let lengths = copies.apply(&folder, &changes);
+    laptop.ack(
+        id,
+        Ack {
+            lengths,
+            ..Ack::default()
+        },
+    );
+    laptop.take_until(&mut copies, Duration::from_secs(2), &|c| holds(c, &recent));
+    assert!(copies.get(&old).is_none());
+    assert!(laptop.hears_nothing(Duration::from_secs(1)));
+
+    // Resumed, the old session crosses.
+    append(&old, "{\"resumed\":true}\n");
+    laptop.take_until(&mut copies, Duration::from_secs(2), &|c| holds(c, &old));
+}
+
+#[test]
+fn a_keel_run_crosses_and_moves_into_the_archive_on_the_laptop_when_it_stops() {
+    let (sandbox, one, mut laptop) = server_with_a_mirrored_tree("mirror-keel");
+    let run = run_folder(&sandbox, &one);
+    let mut copies = Copies::default();
+
+    // A run's folder, with a temporary file a keel that stopped part way
+    // through a write left behind, which its listing passes over.
+    fs::create_dir_all(&run).unwrap();
+    fs::write(run.join(".status.Lf02Xq"), "{\"state\":").unwrap();
+    let decisions = run.join("decisions.tsv");
+    append(&decisions, "when\tstep 1\n");
+    let mut taken = laptop.take_until(&mut copies, Duration::from_secs(2), &|c| {
+        holds(c, &decisions)
+    });
+    taken.extend(laptop.settle(&mut copies));
+
+    // Watched now: keel writes status.json beside it and renames it over
+    // the old one, and the temporary file it writes is passed over too.
+    let status = run.join("status.json");
+    let write_status = |state: &str| {
+        let temp = run.join(".status.Xa81Qz");
+        fs::write(&temp, format!("{{\"state\":\"{state}\"}}")).unwrap();
+        fs::rename(&temp, &status).unwrap();
+    };
+    for (state, step) in [("active", "step 2"), ("paused", "step 3")] {
+        write_status(state);
+        append(&decisions, &format!("when\t{step}\n"));
+        taken.extend(
+            laptop.take_until(&mut copies, Duration::from_secs(2), &|c| {
+                holds(c, &status) && holds(c, &decisions)
+            }),
+        );
+    }
+    taken.retain(|change| changed(change).starts_with(".status."));
+    assert_eq!(taken, [], "keel's temporary file crossed");
+
+    // Stopped: the run moves into the archive.
+    let ended = archive(&sandbox, &one).join("2026-12-14T22:00:48Z");
+    fs::create_dir_all(ended.parent().unwrap()).unwrap();
+    fs::rename(&run, &ended).unwrap();
+    laptop.take_until(&mut copies, Duration::from_secs(3), &|c| {
+        c.get(&status).is_none()
+            && c.get(&decisions).is_none()
+            && holds(c, &ended.join("status.json"))
+            && holds(c, &ended.join("decisions.tsv"))
+    });
+    let status = stdout(&sandbox.run(&["mirror", "status"]));
+    assert!(!status.contains("may be missing"), "{status}");
+}
+
+#[test]
+fn a_folder_batch_the_laptop_could_not_write_marks_its_tree_in_mirror_status() {
+    let (sandbox, one, mut laptop) = server_with_a_mirrored_tree("mirror-folder-failed");
+    let run = run_folder(&sandbox, &one);
+    fs::create_dir_all(&run).unwrap();
+    fs::write(run.join("status.json"), "{}").unwrap();
+    let (id, _, _) = laptop.folder_batch(Duration::from_secs(2));
+    laptop.ack(
+        id,
+        Ack {
+            error: Some("the disk is full".into()),
+            ..Ack::default()
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut status = String::new();
+    while !status.contains("may be missing from the laptop") {
+        assert!(Instant::now() < deadline, "{status}");
+        thread::sleep(Duration::from_millis(100));
+        status = stdout(&sandbox.run(&["mirror", "status"]));
+    }
+}
+
+#[test]
+fn a_laptop_has_at_most_two_mirror_batches_on_their_way_across_its_trees_and_folders() {
+    let (sandbox, one, mut laptop) = server_with_a_mirrored_tree("mirror-in-flight");
+    // Three senders at once: the tree's files and two of its folders.
+    fs::write(one.join("notes"), "notes\n").unwrap();
+    for folder in [transcripts(&sandbox, &one), run_folder(&sandbox, &one)] {
+        fs::create_dir_all(&folder).unwrap();
+        append(&folder.join("log.jsonl"), "{}\n");
+    }
+    let mut waiting = Vec::new();
+    while let Ok((id, _)) = laptop.from_relay.recv_timeout(Duration::from_secs(2)) {
+        waiting.push(id);
+    }
+    assert_eq!(waiting.len(), 2, "{waiting:?}");
+    // Each answered lets the next go.
+    laptop.ack(waiting[0], Ack::default());
+    let (id, _) = laptop.next(Duration::from_secs(2));
+    laptop.ack(id, Ack::default());
+    laptop.ack(waiting[1], Ack::default());
+}
+
+#[test]
+fn a_servers_own_folders_follow_its_trees_in_place_of_claudes_and_keels() {
+    let sandbox = server("mirror-own-folders");
+    fs::create_dir_all(sandbox.dir.join(".config/tether")).unwrap();
+    sandbox.write(
+        ".config/tether/mirror.toml",
+        "folders = [\"~/notes/{key}\"]\n",
+    );
+    let src = repo(&sandbox);
+    let one = tree(&sandbox, "1");
+    add_tree(&sandbox, &src, &one, Some("feature"));
+    let copy = bare(&sandbox);
+    let mut laptop = Laptop::start(&sandbox);
+    laptop.hello(&sandbox, Some(Vec::new()));
+    laptop.update(&sandbox, &copy, Duration::from_secs(5));
+
+    let mut copies = Copies::default();
+    let (notes, claude) = (
+        sandbox.dir.join("notes").join(key(&one)),
+        transcripts(&sandbox, &one),
+    );
+    for folder in [&notes, &claude] {
+        fs::create_dir_all(folder).unwrap();
+        append(&folder.join("s.jsonl"), "{}\n");
+    }
+    laptop.take_until(&mut copies, Duration::from_secs(2), &|c| {
+        holds(c, &notes.join("s.jsonl"))
+    });
+    laptop.settle(&mut copies);
+    assert!(copies.get(&claude.join("s.jsonl")).is_none());
 }
 
 /// A `tether connect` whose stand-in ssh passes what the test writes to
@@ -1606,4 +2095,232 @@ fn a_laptop_writes_each_saved_file_into_its_tree_and_nothing_outside_it() {
     );
     assert!(ack.error.is_some(), "{ack:?}");
     assert_eq!(fs::read_to_string(one.join("README")).unwrap(), "edited\n");
+}
+
+#[test]
+fn a_laptop_appends_only_at_its_copys_length_and_only_in_a_folder_its_templates_name_for_a_tree_it_holds()
+ {
+    let (sandbox, src, mut connect) = laptop("mirror-laptop-folder");
+    let one = tree(&sandbox, "1");
+    let head = head(&sandbox, &src);
+    let repo = sent(&src, &head, vec![at(&one, Some("main"), &head)]);
+    let ack = connect.mirror(&sandbox, &src, &repo, &["main"]);
+    assert_eq!(ack.error, None, "{ack:?}");
+    let folder = transcripts(&sandbox, &one);
+    let send = |connect: &mut Connect, tree: &Path, folder: &Path, changes: Vec<Change>| {
+        connect.request(Request::MirrorFolder {
+            repo: repo.source.clone(),
+            tree: tree.to_str().unwrap().into(),
+            folder: folder.to_str().unwrap().into(),
+            changes,
+        })
+    };
+    let grow = |path: &str, offset: u64, text: &[u8]| Change::Append {
+        path: path.into(),
+        offset,
+        data: pack(text),
+    };
+
+    // A first piece put in place whole, then the lines after it, in a
+    // folder made for it, private.
+    let ack = send(
+        &mut connect,
+        &one,
+        &folder,
+        vec![
+            Change::File {
+                path: "s.jsonl".into(),
+                data: pack(b"a\n"),
+                exec: false,
+            },
+            grow("s.jsonl", 2, b"b\n"),
+            grow("s/subagents/agent.jsonl", 0, b"c\n"),
+        ],
+    );
+    assert_eq!((ack.error, ack.lengths), (None, Vec::new()));
+    let session = folder.join("s.jsonl");
+    assert_eq!(fs::read(&session).unwrap(), b"a\nb\n");
+    assert_eq!(
+        fs::read(folder.join("s/subagents/agent.jsonl")).unwrap(),
+        b"c\n"
+    );
+    let mode = fs::metadata(&folder).unwrap().permissions();
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o077, 0);
+
+    // At another length, or none, an append is left out and the length
+    // said; an empty one at the right length asks and changes nothing.
+    let ack = send(
+        &mut connect,
+        &one,
+        &folder,
+        vec![
+            grow("s.jsonl", 1, b"x\n"),
+            grow("s.jsonl", 4, b""),
+            grow("missing.jsonl", 5, b"x\n"),
+        ],
+    );
+    assert_eq!(ack.error, None, "{ack:?}");
+    assert_eq!(
+        ack.lengths,
+        [
+            Length {
+                path: "s.jsonl".into(),
+                len: 4,
+            },
+            Length {
+                path: "missing.jsonl".into(),
+                len: 0,
+            },
+        ]
+    );
+    assert_eq!(fs::read(&session).unwrap(), b"a\nb\n");
+    assert!(!folder.join("missing.jsonl").exists());
+
+    // Never through a link, out of the folder, into a folder none of this
+    // laptop's own templates names for the tree, though named after it, or
+    // for a tree tether did not make.
+    let outside = sandbox.dir.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("victim"), "mine\n").unwrap();
+    std::os::unix::fs::symlink(outside.join("victim"), folder.join("link.jsonl")).unwrap();
+    std::os::unix::fs::symlink(&outside, folder.join("escape")).unwrap();
+    for path in ["link.jsonl", "escape/victim", "../../outside/victim"] {
+        let ack = send(
+            &mut connect,
+            &one,
+            &folder,
+            vec![grow(path, 5, b"theirs\n")],
+        );
+        assert!(
+            ack.error.is_some() || !ack.lengths.is_empty(),
+            "{path}: {ack:?}"
+        );
+    }
+    assert_eq!(fs::read(outside.join("victim")).unwrap(), b"mine\n");
+    let theirs = tree(&sandbox, "9");
+    fs::create_dir_all(&theirs).unwrap();
+    for (tree, folder) in [
+        (&one, sandbox.dir.join(".claude/projects/elsewhere")),
+        (&one, sandbox.dir.join(".ssh").join(key(&one))),
+        (&one, transcripts(&sandbox, &theirs)),
+        (&theirs, transcripts(&sandbox, &theirs)),
+    ] {
+        let ack = send(
+            &mut connect,
+            tree,
+            &folder,
+            vec![grow("s.jsonl", 0, b"x\n")],
+        );
+        assert!(ack.error.is_some(), "{folder:?}: {ack:?}");
+        assert!(!folder.exists());
+    }
+
+    // A removal never makes a folder, and one that empties a folder, as
+    // keel's run moving to its archive does, removes it, and nothing above.
+    let run = run_folder(&sandbox, &one);
+    let ack = send(
+        &mut connect,
+        &one,
+        &run,
+        vec![Change::Removed {
+            path: "status.json".into(),
+        }],
+    );
+    assert_eq!(ack.error, None, "{ack:?}");
+    assert!(!sandbox.dir.join(".local/state/keel").exists());
+    let status = |data: &[u8]| Change::File {
+        path: "status.json".into(),
+        data: pack(data),
+        exec: false,
+    };
+    let ack = send(&mut connect, &one, &run, vec![status(b"{}")]);
+    assert_eq!(ack.error, None, "{ack:?}");
+    assert!(run.join("status.json").is_file());
+    let ack = send(
+        &mut connect,
+        &one,
+        &run,
+        vec![Change::Removed {
+            path: "status.json".into(),
+        }],
+    );
+    assert_eq!(ack.error, None, "{ack:?}");
+    assert!(!run.exists());
+    assert!(run.parent().unwrap().is_dir());
+    // An append there now finds nothing, says so, and makes nothing.
+    let ack = send(
+        &mut connect,
+        &one,
+        &run,
+        vec![grow("decisions.tsv", 9, b"x\n")],
+    );
+    assert_eq!(ack.error, None, "{ack:?}");
+    assert_eq!(
+        ack.lengths,
+        [Length {
+            path: "decisions.tsv".into(),
+            len: 0,
+        }]
+    );
+    assert!(!run.exists());
+
+    // Nor while the laptop is in charge.
+    fs::write(sandbox.dir.join(".local/state/tether/mirror/writer"), "").unwrap();
+    let ack = send(
+        &mut connect,
+        &one,
+        &folder,
+        vec![grow("s.jsonl", 4, b"c\n")],
+    );
+    assert!(ack.error.is_some(), "{ack:?}");
+    assert_eq!(fs::read(&session).unwrap(), b"a\nb\n");
+}
+
+#[test]
+fn a_laptop_writes_into_the_folders_its_own_mirror_toml_names_each_ending_in_the_trees_key() {
+    let (sandbox, src, mut connect) = laptop("mirror-laptop-own-folders");
+    sandbox.write(
+        ".config/tether/mirror.toml",
+        "enabled = true\nfolders = [\"~/notes/{key}\"]\n",
+    );
+    let one = tree(&sandbox, "1");
+    let head = head(&sandbox, &src);
+    let repo = sent(&src, &head, vec![at(&one, Some("main"), &head)]);
+    let ack = connect.mirror(&sandbox, &src, &repo, &["main"]);
+    assert_eq!(ack.error, None, "{ack:?}");
+    let mut send = |folder: &Path| {
+        connect.request(Request::MirrorFolder {
+            repo: repo.source.clone(),
+            tree: one.to_str().unwrap().into(),
+            folder: folder.to_str().unwrap().into(),
+            changes: vec![Change::File {
+                path: "n.md".into(),
+                data: pack(b"notes\n"),
+                exec: false,
+            }],
+        })
+    };
+
+    let notes = sandbox.dir.join("notes").join(key(&one));
+    let ack = send(&notes);
+    assert_eq!(ack.error, None, "{ack:?}");
+    assert_eq!(fs::read(notes.join("n.md")).unwrap(), b"notes\n");
+    // The defaults are not this laptop's folders now.
+    let claude = transcripts(&sandbox, &one);
+    let ack = send(&claude);
+    assert!(ack.error.is_some(), "{ack:?}");
+    assert!(!claude.exists());
+
+    // A template the key does not end is refused, so no folder below a
+    // tree's is written on the strength of it.
+    sandbox.write(
+        ".config/tether/mirror.toml",
+        "enabled = true\nfolders = [\"~/notes/{key}/more\"]\n",
+    );
+    let ack = send(&notes.join("more"));
+    assert!(
+        ack.error.as_deref().is_some_and(|e| e.contains("{key}")),
+        "{ack:?}"
+    );
+    assert!(!notes.join("more").exists());
 }

@@ -109,7 +109,7 @@ pub fn hub() -> Result<()> {
         .ok();
     #[cfg(target_os = "linux")]
     let mirror = crate::mirror::Settings::load()
-        .and_then(|settings| crate::mirror::server::Server::new(settings.roots))
+        .and_then(|settings| crate::mirror::server::Server::new(settings.roots, settings.folders))
         .inspect_err(|err| eprintln!("tether hub: trees will not be mirrored: {err:#}"))
         .ok()
         .map(Arc::new);

@@ -140,7 +140,7 @@ Turn it on in `~/.config/tether/mirror.toml` on the laptop:
 enabled = true
 ```
 
-On the server the same file can name the folders whose trees are mirrored, `roots = ["~/.treehouse"]` by default.
+On the server the same file can name the folders whose trees are mirrored, `roots = ["~/.treehouse"]` by default, and each tree's folders outside it that follow it, `folders = ["~/.claude/projects/{key}", "~/.local/state/keel/runs/{key}", "~/.local/state/keel/runs/archive/{key}"]` by default, where `{key}` is the tree's path with each `/` and `.` as `-`, as Claude and keel name them.
 The laptop needs the same home as the server, since each tree goes to the same path; one with another home refuses the mirror, and says so.
 
 ```sh
@@ -163,6 +163,16 @@ Each file goes whole and compressed on the bulk stream, keeping its executable b
 A file over 32 MiB once compressed is not sent, and `tether mirror status` names it.
 Only saves made while the hub runs cross: files already changed when it starts wait for a catch-up, and so do any saved while inotify dropped events or after a `.gitignore` changed which folders count, which `tether mirror status` marks.
 The laptop writes each file beside its place and moves it in whole, only inside a tree tether made there.
+Each tree's folders follow too, so its Claude transcripts are there for `claude --resume` and its keel run for `keel status` on the laptop, at the same paths.
+A transcript, or any `.jsonl` or `.tsv` file, only grows, so each reply sends only the whole lines added since the laptop's copy, never a line still being written.
+The laptop takes those bytes only when its copy is the length they were sent for, and says its length otherwise, so the hub sends from there, or the file whole when the copy is longer.
+Any other file, such as keel's `status.json`, goes whole each time it is written, and a file made or renamed in goes whole, in pieces of 8 MiB for a long transcript.
+A laptop's first copy of a folder carries the files written in it in the last 7 days; an older session crosses once it changes.
+When keel stops a run and moves its folder into the archive, the laptop's copy goes from the run's folder and appears in the archive.
+The laptop writes only into a folder its own `folders` name for a tree tether made there, inside its home, never through a link, and keeps the folders it makes private to you.
+A server with its own `folders` needs the same `folders` in the laptop's `mirror.toml`, or the laptop refuses them.
+A removal never makes a folder there, and a folder its removals leave empty, as a run's is once it moves to the archive, goes too.
+At most two large mirror messages, batches of files and pieces of a bundle, are on their way to a laptop at once, so a first copy of many trees holds little of the server's memory.
 A tree removed on the server is removed on the laptop too.
 A folder at a tree's path that tether did not make, any folder whose `.git` does not point into tether's repositories, is left untouched, and `tether mirror status` names it.
 With `enabled` unset, nothing is sent to the laptop.

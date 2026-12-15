@@ -16,12 +16,20 @@
 //! and compressed, and each one removed; the laptop writes them into its
 //! copy of the tree.
 //!
+//! Each tree's folders outside it follow too, so an agent's conversation
+//! and its keel run can be picked up on the laptop: its Claude transcripts
+//! and keel's run state, by default ([`folders`]). A file that only grows,
+//! such as a transcript, goes as the bytes added since the laptop's copy,
+//! and any other whole.
+//!
 //! Settings live in `~/.config/tether/mirror.toml`, apart from
 //! `config.toml`, which an older tether would refuse for a key it does not
-//! know: `enabled` on the laptop, `roots` on the server.
+//! know: `enabled` on the laptop, `roots` and `folders` on the server.
 
 #[cfg(target_os = "linux")]
 mod files;
+#[cfg(target_os = "linux")]
+mod folders;
 pub mod laptop;
 #[cfg(target_os = "linux")]
 pub mod server;
@@ -42,12 +50,24 @@ use crate::protocol::{Ack, Branch, Ref, Remote, Request, TreeStatus, Upstream};
 /// The folder trees are mirrored from when `roots` names none.
 const DEFAULT_ROOT: &str = "~/.treehouse";
 
+/// What names a tree in a folder's template.
+const KEY: &str = "{key}";
+
+/// Each tree's folders outside it that are mirrored when `folders` names
+/// none: its Claude transcripts, its keel run, and the runs keel archived.
+const DEFAULT_FOLDERS: [&str; 3] = [
+    "~/.claude/projects/{key}",
+    "~/.local/state/keel/runs/{key}",
+    "~/.local/state/keel/runs/archive/{key}",
+];
+
 /// `~/.config/tether/mirror.toml`. Every key is optional.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
     enabled: Option<bool>,
     roots: Option<Vec<String>>,
+    folders: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +76,9 @@ pub struct Settings {
     pub enabled: bool,
     /// On the server: the folders whose trees are mirrored.
     pub roots: Vec<PathBuf>,
+    /// On the server: each tree's folders outside it that are mirrored, as
+    /// templates ending in `/{key}`, which [`folder`] fills in.
+    pub folders: Vec<String>,
 }
 
 impl Settings {
@@ -72,20 +95,52 @@ impl Settings {
         let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
         // `~/` as a shell reads it, since that is how a path is written in
         // a config file.
+        let expand = |path: String| match path.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => PathBuf::from(path),
+        };
         let roots = file
             .roots
             .unwrap_or_else(|| vec![DEFAULT_ROOT.to_owned()])
             .into_iter()
-            .map(|root| match root.strip_prefix("~/") {
-                Some(rest) => home.join(rest),
-                None => PathBuf::from(root),
-            })
+            .map(expand)
             .collect();
+        let folders = file
+            .folders
+            .unwrap_or_else(|| DEFAULT_FOLDERS.map(str::to_owned).to_vec())
+            .into_iter()
+            .map(|template| {
+                // The laptop writes only into a folder named after a tree it
+                // holds, so the key must be the last part.
+                if !template.ends_with(&format!("/{KEY}")) || template.matches(KEY).count() != 1 {
+                    bail!(
+                        "{} names {template:?} in folders; each must end in /{KEY} and name it once",
+                        path.display()
+                    );
+                }
+                expand(template)
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("a folder in {} is not UTF-8", path.display()))
+            })
+            .collect::<Result<_>>()?;
         Ok(Settings {
             enabled: file.enabled.unwrap_or(false),
             roots,
+            folders,
         })
     }
+}
+
+/// The key of the tree at `tree` that names its folders, its path with each
+/// `/` and `.` as `-`, as Claude and keel name them.
+pub fn key(tree: &str) -> String {
+    tree.trim_end_matches('/').replace(['/', '.'], "-")
+}
+
+/// The folder `template` names for the tree at `tree`.
+fn folder(template: &str, tree: &str) -> PathBuf {
+    PathBuf::from(template.replace(KEY, &key(tree)))
 }
 
 /// git, with nothing from the environment choosing its repository, and no

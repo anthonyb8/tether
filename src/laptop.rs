@@ -51,6 +51,12 @@ pub fn handle(
             tree,
             changes,
         } => mirror.files(&repo, &tree, &changes),
+        Request::MirrorFolder {
+            repo,
+            tree,
+            folder,
+            changes,
+        } => mirror.folder(&repo, &tree, &folder, &changes),
         Request::MirrorStatus | Request::MirrorProbe { .. } => {
             Ack::error("the mirror's status is answered by the hub")
         }

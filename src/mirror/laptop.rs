@@ -11,11 +11,16 @@
 //! The server's working files come apart, each saved file written whole
 //! into the tree and each removed one removed, only ever inside a tree
 //! tether made, and never while this laptop is in charge.
+//!
+//! So do each tree's folders outside it, such as its Claude transcripts,
+//! into a folder named after a tree tether made here, inside this home: a
+//! file that only grows takes the bytes added to it only at the length
+//! they were sent for, and says its length when that is not its own.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,7 +32,9 @@ use anyhow::{Context, Result, bail};
 use super::{Settings, branches, git, git_in, refs, remotes, run, run_with, socket_path};
 use crate::config;
 use crate::link::Link;
-use crate::protocol::{Ack, Change, Have, Remote, Repo, Request, Tree, TreeState, TreeStatus};
+use crate::protocol::{
+    Ack, Change, Have, Length, Remote, Repo, Request, Tree, TreeState, TreeStatus,
+};
 
 /// What a laptop with the mirror off says, and how to turn it on.
 const OFF: &str = "enabled is not set in ~/.config/tether/mirror.toml on this laptop";
@@ -163,6 +170,31 @@ impl Mirror {
         let _held = lock.lock().unwrap();
         match write_files(source, tree, changes) {
             Ok(()) => Ack::ok(),
+            Err(err) => Ack::error(format!("{err:#}")),
+        }
+    }
+
+    /// Writes a batch of the server's changes in `folder`, a folder of the
+    /// tree at `tree` outside it, when that tree is one tether made here
+    /// from the copy of `source`.
+    pub fn folder(&self, source: &str, tree: &str, folder: &str, changes: &[Change]) -> Ack {
+        if !self.on() {
+            return Ack::error(OFF_HERE);
+        }
+        if is_writer() {
+            return Ack::error(
+                "this laptop is in charge, so the server's files are not written here",
+            );
+        }
+        // Held as the tree's repository is, so the tree is never removed
+        // while its folder is written on the strength of it.
+        let lock = self.lock(source);
+        let _held = lock.lock().unwrap();
+        match write_folder(source, tree, folder, changes) {
+            Ok(lengths) => Ack {
+                lengths,
+                ..Ack::ok()
+            },
             Err(err) => Ack::error(format!("{err:#}")),
         }
     }
@@ -686,10 +718,137 @@ fn write_files(source: &str, tree: &str, changes: &[Change]) -> Result<()> {
     }
 }
 
-/// Applies one change inside `root`, never through a link, so nothing
-/// outside the tree is written or removed.
-fn change_file(root: &Path, change: &Change) -> Result<()> {
-    let (Change::File { path, .. } | Change::Link { path, .. } | Change::Removed { path }) = change;
+/// Writes `changes` into `folder`, when it is the folder one of this
+/// laptop's own templates names for the tree at `tree`, and that tree is
+/// one tether made here from the copy of `source`; the folder is made only
+/// for a change that writes, and goes once its removals leave it empty.
+/// Returns each append that found its file at another length, and fails
+/// with the first change that failed, having tried each.
+fn write_folder(source: &str, tree: &str, folder: &str, changes: &[Change]) -> Result<Vec<Length>> {
+    let root = Path::new(folder);
+    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+    if !in_home(Path::new(tree), &home) {
+        bail!("{tree} is not a plain path inside this laptop's home");
+    }
+    // The laptop's own templates, not the server's word, say where a tree's
+    // folders are, so a server cannot make a folder anywhere in this home.
+    let named = Settings::load()?
+        .folders
+        .iter()
+        .any(|template| super::folder(template, tree) == root);
+    if !in_home(root, &home) || !named {
+        bail!(
+            "{folder} is not one of {tree}'s folders in this laptop's ~/.config/tether/mirror.toml"
+        );
+    }
+    match made_by(Path::new(tree))? {
+        Made::Copy(copy) if copy == repo_dir(source)? => {}
+        _ => bail!("{tree} is not a tree tether made here"),
+    }
+    let writes = changes.iter().any(|change| match change {
+        Change::File { .. } | Change::Link { .. } => true,
+        Change::Append { offset, .. } => *offset == 0,
+        Change::Removed { .. } => false,
+    });
+    if writes {
+        // Private, as what is in it is: a conversation, or a run's state.
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(root)
+            .with_context(|| format!("could not create {folder}"))?;
+    }
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_dir() => {}
+        // Nothing here to remove or append to.
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(changes
+                .iter()
+                .filter_map(|change| match change {
+                    Change::Append { path, .. } => Some(Length {
+                        path: path.clone(),
+                        len: 0,
+                    }),
+                    _ => None,
+                })
+                .collect());
+        }
+        _ => bail!("{folder} is not a folder here"),
+    }
+    let mut lengths = Vec::new();
+    let mut failed = Vec::new();
+    for change in changes {
+        let result = match change {
+            Change::Append { path, offset, data } => {
+                append(root, path, *offset, &data.0).map(|len| {
+                    lengths.extend(len.map(|len| Length {
+                        path: path.clone(),
+                        len,
+                    }))
+                })
+            }
+            change => change_file(root, change),
+        };
+        if let Err(err) = result {
+            failed.push(format!("{err:#}"));
+        }
+    }
+    // Emptied, as keel's run folder is once the run moves to the archive;
+    // only the folder itself, never what is above it.
+    if changes
+        .iter()
+        .any(|change| matches!(change, Change::Removed { .. }))
+    {
+        let _ = fs::remove_dir(root);
+    }
+    match failed.as_slice() {
+        [] => Ok(lengths),
+        [only] => bail!("{only}"),
+        [first, rest @ ..] => bail!("{first}, and {} more failed", rest.len()),
+    }
+}
+
+/// Adds `data`, compressed, to the file at `path` in `root` when it is
+/// `offset` bytes long, making it when that is 0; else returns its length,
+/// 0 when there is none, leaving it as it is.
+fn append(root: &Path, path: &str, offset: u64, data: &[u8]) -> Result<Option<u64>> {
+    let (target, parent) = inside(root, path)?;
+    if !folders(root, parent, offset == 0)? {
+        return Ok(Some(0));
+    }
+    let mut file = match fs::File::options()
+        .append(true)
+        .create(offset == 0)
+        .mode(0o600)
+        // Never through a link, which could lead out of the folder.
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&target)
+    {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Some(0)),
+        result => result.with_context(|| format!("could not open {}", target.display()))?,
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("{} is not a file here", target.display());
+    }
+    if meta.len() != offset {
+        return Ok(Some(meta.len()));
+    }
+    let mut decoder = ruzstd::decoding::StreamingDecoder::new(data)
+        .map_err(|err| anyhow::anyhow!("could not read the bytes for {path}: {err}"))?;
+    // Whole, so a failure part way leaves the copy as it was rather than
+    // with a part of what was sent.
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut decoder, &mut bytes)
+        .with_context(|| format!("could not read the bytes for {path}"))?;
+    file.write_all(&bytes)
+        .with_context(|| format!("could not write {}", target.display()))?;
+    Ok(None)
+}
+
+/// The path at `path` in `root`, and its folder in `root`, when it is a
+/// plain path inside it.
+fn inside<'a>(root: &Path, path: &'a str) -> Result<(PathBuf, &'a Path)> {
     let rel = Path::new(path);
     // Never the tree's `.git`, which ties it to tether's copy, nor a
     // repository's inside it, in any case, since a case-insensitive disk
@@ -700,7 +859,17 @@ fn change_file(root: &Path, change: &Change) -> Result<()> {
     let Some(parent) = rel.parent().filter(|_| plain && !path.is_empty()) else {
         bail!("{path:?} is not a plain path inside the tree");
     };
-    let target = root.join(rel);
+    Ok((root.join(rel), parent))
+}
+
+/// Applies one change inside `root`, never through a link, so nothing
+/// outside the tree is written or removed.
+fn change_file(root: &Path, change: &Change) -> Result<()> {
+    let (Change::File { path, .. }
+    | Change::Link { path, .. }
+    | Change::Removed { path }
+    | Change::Append { path, .. }) = change;
+    let (target, parent) = inside(root, path)?;
     match change {
         Change::Removed { .. } => {
             if !folders(root, parent, false)? {
@@ -745,6 +914,8 @@ fn change_file(root: &Path, change: &Change) -> Result<()> {
             folders(root, parent, true)?;
             replace(&target, |temp| std::os::unix::fs::symlink(to, temp))
         }
+        // Only a folder's files grow, and write_folder takes those.
+        Change::Append { .. } => bail!("{path:?} only grows in a tree's folder, not in the tree"),
     }
 }
 

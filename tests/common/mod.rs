@@ -508,6 +508,12 @@ pub mod wire {
             path: String,
             hash: [u8; 32],
         },
+        MirrorFolder {
+            repo: String,
+            tree: String,
+            folder: String,
+            changes: Vec<Change>,
+        },
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -524,6 +530,17 @@ pub mod wire {
         Removed {
             path: String,
         },
+        Append {
+            path: String,
+            offset: u64,
+            data: Vec<u8>,
+        },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Length {
+        pub path: String,
+        pub len: u64,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -625,6 +642,7 @@ pub mod wire {
         pub trees: Vec<TreeStatus>,
         pub mirror_cpu_us: Option<u64>,
         pub mirror_bytes: Option<u64>,
+        pub lengths: Vec<Length>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

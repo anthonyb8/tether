@@ -10,6 +10,11 @@
 //! A tree's saved files go to each laptop that has its copy of the tree in
 //! place, in batches, with at most one of each tree's in flight, so a burst
 //! of saves made while one crosses goes in the next.
+//!
+//! So do a tree's folders outside it, each on its own: a laptop's first
+//! copy of one carries what was written in it in the last week, and each
+//! change after that what it touched, a growing file from the length the
+//! laptop's copy has.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -18,17 +23,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result};
 
 use super::files::{self, Held, Loaded, Watcher};
+use super::folders::{self, Found};
 use super::{git_in, run, run_with};
 use crate::bench::Charge;
 use crate::config;
 use crate::hub::answer;
 use crate::link::{Failed, Link};
-use crate::protocol::{Ack, Blob, Change, Hash, Have, Repo, Request, TreeState, TreeStatus};
+use crate::protocol::{
+    Ack, Blob, Change, Hash, Have, Length, Repo, Request, TreeState, TreeStatus,
+};
 
 /// The most of a bundle one request carries: far under the link's
 /// largest message, and a few seconds at a slow link's speed.
@@ -40,6 +48,12 @@ const BATCH: usize = 16 * 1024 * 1024;
 /// A file larger than this is read once the files before it are sent, as
 /// reading and compressing it takes a while.
 const LARGE: u64 = 1024 * 1024;
+/// How many of a laptop's large mirror messages, batches of files or of a
+/// folder's changes and pieces of a bundle, are on their way to it at
+/// once, across every tree and repository. The link queues what it is
+/// given without limit, so this is what keeps a first copy of many trees
+/// to a few tens of MiB in the hub's memory rather than GiB.
+const IN_FLIGHT: usize = 2;
 
 /// A repository on the server as last read.
 #[derive(Debug, PartialEq, Eq)]
@@ -84,6 +98,11 @@ pub struct Server {
     watching: Once,
     /// The trees' files, watched from then.
     files: OnceLock<Arc<Watcher>>,
+    /// Each tree's folders outside it, as templates `super::folder` fills
+    /// in.
+    templates: Vec<String>,
+    /// Those folders, watched from then.
+    folders: OnceLock<Arc<folders::Watcher>>,
     /// Signalled with each batch of files a laptop takes, for a probe.
     taken: (Mutex<()>, Condvar),
 }
@@ -97,6 +116,83 @@ struct Peer {
     repos: Mutex<HashMap<String, Sync>>,
     /// Each tree's files, by its path.
     files: Mutex<HashMap<String, Files>>,
+    /// Each tree's folders outside it, by their paths.
+    folders: Mutex<HashMap<String, Folder>>,
+    /// Its large messages on their way now.
+    slots: Slots,
+}
+
+/// A count of messages on their way to one laptop, held to [`IN_FLIGHT`].
+#[derive(Default)]
+struct Slots {
+    taken: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Slots {
+    /// Waits for a slot, held until the slot is dropped.
+    fn take(&self) -> Slot<'_> {
+        let mut taken = self.taken.lock().unwrap();
+        while *taken >= IN_FLIGHT {
+            taken = self.freed.wait(taken).unwrap();
+        }
+        *taken += 1;
+        Slot(self)
+    }
+}
+
+struct Slot<'a>(&'a Slots);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        *self.0.taken.lock().unwrap() -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// Where one tree's folder outside it stands with one laptop.
+struct Folder {
+    /// The tree it is the folder of.
+    tree: String,
+    /// Paths in it written, removed or renamed since the last batch was
+    /// read; it starts with the folder itself, for the laptop's first copy.
+    pending: BTreeSet<PathBuf>,
+    /// Those of them made or renamed in.
+    fresh: BTreeSet<PathBuf>,
+    /// Whether the next batch is a first copy, which leaves out files
+    /// older than [`folders::FIRST`].
+    first: bool,
+    /// What the laptop holds of each file, by its path in the folder.
+    sent: BTreeMap<String, Holds>,
+    /// Files left behind as too large.
+    skipped: BTreeSet<String>,
+    /// Whether files may be missing there, as after a batch failed, until
+    /// a first copy is made again.
+    stale: bool,
+    busy: bool,
+}
+
+impl Folder {
+    fn new(tree: &str) -> Folder {
+        Folder {
+            tree: tree.to_owned(),
+            pending: BTreeSet::from([PathBuf::new()]),
+            fresh: BTreeSet::new(),
+            first: true,
+            sent: BTreeMap::new(),
+            skipped: BTreeSet::new(),
+            stale: false,
+            busy: false,
+        }
+    }
+}
+
+/// What a laptop holds of a file in a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    /// A growing file, this long.
+    Len(u64),
+    Whole(Held),
 }
 
 /// Where one tree's files stand with one laptop.
@@ -131,7 +227,7 @@ struct Sync {
 }
 
 impl Server {
-    pub fn new(roots: Vec<PathBuf>) -> Result<Server> {
+    pub fn new(roots: Vec<PathBuf>, templates: Vec<String>) -> Result<Server> {
         let home = std::env::var("HOME").context("HOME is not set")?;
         Ok(Server {
             home,
@@ -141,6 +237,8 @@ impl Server {
             peers: Mutex::default(),
             watching: Once::new(),
             files: OnceLock::new(),
+            templates,
+            folders: OnceLock::new(),
             taken: Default::default(),
         })
     }
@@ -198,6 +296,8 @@ impl Server {
                     .collect(),
             ),
             files: Mutex::default(),
+            folders: Mutex::default(),
+            slots: Slots::default(),
         });
         self.peers.lock().unwrap().push(Arc::clone(&peer));
         if !on {
@@ -208,6 +308,12 @@ impl Server {
                 Ok(watcher) => drop(self.files.set(watcher)),
                 Err(err) => {
                     eprintln!("tether hub: the mirror will not send saved files: {err:#}")
+                }
+            }
+            match folders::Watcher::start(Arc::clone(self)) {
+                Ok(watcher) => drop(self.folders.set(watcher)),
+                Err(err) => {
+                    eprintln!("tether hub: the mirror will not send trees' folders: {err:#}")
                 }
             }
             let server = Arc::clone(self);
@@ -238,21 +344,27 @@ impl Server {
             }
             repos.insert(key.clone(), Arc::new(source));
         }
+        let trees: BTreeSet<String> = self
+            .repos
+            .lock()
+            .unwrap()
+            .values()
+            .flat_map(|source| source.repo.trees.iter().map(|tree| tree.path.clone()))
+            .collect();
         if let Some(watcher) = self.files.get() {
-            let trees: BTreeSet<PathBuf> = self
-                .repos
-                .lock()
-                .unwrap()
-                .values()
-                .flat_map(|source| {
-                    source
-                        .repo
-                        .trees
-                        .iter()
-                        .map(|tree| PathBuf::from(&tree.path))
-                })
-                .collect();
-            watcher.trees(&trees);
+            watcher.trees(&trees.iter().map(PathBuf::from).collect());
+        }
+        if let Some(watcher) = self.folders.get() {
+            watcher.folders(
+                trees
+                    .iter()
+                    .flat_map(|tree| {
+                        self.templates
+                            .iter()
+                            .map(move |template| (super::folder(template, tree), tree.clone()))
+                    })
+                    .collect(),
+            );
         }
         for peer in self.on() {
             self.kick(&peer, &key);
@@ -452,12 +564,7 @@ impl Server {
             if holds {
                 continue;
             }
-            let size = path.len()
-                + match &change {
-                    Change::File { data, .. } => data.0.len(),
-                    Change::Link { target, .. } => target.len(),
-                    Change::Removed { .. } => 0,
-                };
+            let size = path.len() + compressed(&change);
             if batch.size + size > BATCH && !batch.changes.is_empty() {
                 self.send_batch(peer, source, tree, std::mem::take(&mut batch))?;
             }
@@ -478,6 +585,7 @@ impl Server {
         tree: &str,
         batch: Batch,
     ) -> Result<(), Sent> {
+        let slot = peer.slots.take();
         ask(
             &peer.link,
             Request::MirrorFiles {
@@ -486,6 +594,7 @@ impl Server {
                 changes: batch.changes,
             },
         )?;
+        drop(slot);
         {
             let mut files = peer.files.lock().unwrap();
             let state = files.entry(tree.to_owned()).or_default();
@@ -500,6 +609,358 @@ impl Server {
         let _held = self.taken.0.lock().unwrap();
         self.taken.1.notify_all();
         Ok(())
+    }
+
+    /// Sends what a burst of changes in `folder`, a folder of `tree`
+    /// outside it, touched, by paths in it, to every laptop with the
+    /// mirror on, `fresh` naming those made or renamed in.
+    pub fn logged(
+        self: &Arc<Self>,
+        tree: &str,
+        folder: &Path,
+        touched: BTreeSet<PathBuf>,
+        fresh: BTreeSet<PathBuf>,
+    ) {
+        let Some(key) = folder.to_str() else {
+            return;
+        };
+        for peer in self.on() {
+            {
+                let mut folders = peer.folders.lock().unwrap();
+                let state = folders
+                    .entry(key.to_owned())
+                    .or_insert_with(|| Folder::new(tree));
+                state.pending.extend(touched.iter().cloned());
+                state.fresh.extend(fresh.iter().cloned());
+            }
+            self.kick_folder(&peer, key);
+        }
+    }
+
+    /// Reads `folder`, a folder of `tree`, whole again for every laptop, as
+    /// a first copy, as when its changes may have gone unseen; marked
+    /// stale until that is done.
+    pub fn relist(self: &Arc<Self>, tree: &str, folder: &Path) {
+        let Some(key) = folder.to_str() else {
+            return;
+        };
+        for peer in self.on() {
+            {
+                let mut folders = peer.folders.lock().unwrap();
+                let state = folders
+                    .entry(key.to_owned())
+                    .or_insert_with(|| Folder::new(tree));
+                state.pending.insert(PathBuf::new());
+                state.first = true;
+                state.stale = true;
+            }
+            self.kick_folder(&peer, key);
+        }
+    }
+
+    /// Starts `peer`'s first copy of each of `tree`'s folders, unless it
+    /// has begun.
+    fn kick_folders(self: &Arc<Self>, peer: &Arc<Peer>, tree: &str) {
+        for template in &self.templates {
+            let folder = super::folder(template, tree);
+            let Some(key) = folder.to_str() else {
+                continue;
+            };
+            peer.folders
+                .lock()
+                .unwrap()
+                .entry(key.to_owned())
+                .or_insert_with(|| Folder::new(tree));
+            self.kick_folder(peer, key);
+        }
+    }
+
+    /// Sends `folder`'s pending changes to `peer` on a thread of its own,
+    /// unless a batch of them is crossing already, or its tree is not in
+    /// place there yet, in which case they wait for it.
+    fn kick_folder(self: &Arc<Self>, peer: &Arc<Peer>, folder: &str) {
+        let mut folders = peer.folders.lock().unwrap();
+        let Some(state) = folders.get_mut(folder) else {
+            return;
+        };
+        if state.busy || state.pending.is_empty() || self.placed(peer, &state.tree).is_none() {
+            return;
+        }
+        state.busy = true;
+        let (server, peer, folder) = (Arc::clone(self), Arc::clone(peer), folder.to_owned());
+        thread::spawn(move || server.work_folder(&peer, &folder));
+    }
+
+    fn work_folder(self: &Arc<Self>, peer: &Arc<Peer>, folder: &str) {
+        let _charge = Charge::start();
+        loop {
+            let (source, tree, touched, fresh, first) = {
+                let mut folders = peer.folders.lock().unwrap();
+                let Some(state) = folders.get_mut(folder) else {
+                    return;
+                };
+                let source = self.placed(peer, &state.tree);
+                match source {
+                    Some(source) if !state.pending.is_empty() => (
+                        source,
+                        state.tree.clone(),
+                        std::mem::take(&mut state.pending),
+                        std::mem::take(&mut state.fresh),
+                        std::mem::replace(&mut state.first, false),
+                    ),
+                    _ => {
+                        state.busy = false;
+                        return;
+                    }
+                }
+            };
+            let since = first.then(|| SystemTime::now() - folders::FIRST);
+            let sent = |under: &str| self.folder_sent_under(peer, folder, under);
+            let plan = folders::plan(Path::new(folder), &touched, &fresh, since, &sent);
+            let to = Unit {
+                source: &source.repo.source,
+                tree: &tree,
+                folder,
+            };
+            match self.send_folder(peer, &to, plan) {
+                Ok(()) => {
+                    if first && let Some(state) = peer.folders.lock().unwrap().get_mut(folder) {
+                        state.stale = false;
+                    }
+                }
+                Err(Sent::Closed) => {
+                    if let Some(state) = peer.folders.lock().unwrap().get_mut(folder) {
+                        state.busy = false;
+                    }
+                    self.left(&peer.link);
+                    return;
+                }
+                Err(Sent::Failed(reason)) => {
+                    eprintln!(
+                        "tether hub: the mirror of {folder} to {} failed: {reason}",
+                        peer.name
+                    );
+                    if let Some(state) = peer.folders.lock().unwrap().get_mut(folder) {
+                        state.stale = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The files `peer` was sent at `under` in `folder`, or below it.
+    fn folder_sent_under(&self, peer: &Peer, folder: &str, under: &str) -> Vec<String> {
+        let folders = peer.folders.lock().unwrap();
+        let Some(state) = folders.get(folder) else {
+            return Vec::new();
+        };
+        if under.is_empty() {
+            return state.sent.keys().cloned().collect();
+        }
+        let below = format!("{under}/");
+        let mut paths: Vec<String> = state
+            .sent
+            .range(below.clone()..)
+            .take_while(|(path, _)| path.starts_with(&below))
+            .map(|(path, _)| path.clone())
+            .collect();
+        if state.sent.contains_key(under) {
+            paths.push(under.to_owned());
+        }
+        paths
+    }
+
+    /// What `peer` holds of the file at `path` in `folder`, as last known.
+    fn holds(&self, peer: &Peer, folder: &str, path: &str) -> Option<Holds> {
+        peer.folders
+            .lock()
+            .unwrap()
+            .get(folder)
+            .and_then(|state| state.sent.get(path))
+            .copied()
+    }
+
+    /// Sends `plan`'s removals, then its files, in batches: a growing file
+    /// from the length the laptop holds, any other whole unless the laptop
+    /// holds it as it is.
+    fn send_folder(&self, peer: &Peer, to: &Unit, plan: folders::Plan) -> Result<(), Sent> {
+        let mut batch = FolderBatch::default();
+        for path in plan.removed {
+            if batch.size + path.len() > BATCH && !batch.changes.is_empty() {
+                self.send_folder_batch(peer, to, std::mem::take(&mut batch))?;
+            }
+            batch.size += path.len();
+            batch.changes.push(Change::Removed { path: path.clone() });
+            batch.sent.push((path, None));
+        }
+        for found in plan.files {
+            if found.size > LARGE && !batch.changes.is_empty() {
+                self.send_folder_batch(peer, to, std::mem::take(&mut batch))?;
+            }
+            if folders::grows(&found.path) {
+                self.send_growth(peer, to, &found, &mut batch)?;
+                continue;
+            }
+            let (change, held) = match files::read(Path::new(to.folder), &found.path) {
+                Ok(Loaded::Change(change @ Change::File { .. }, held)) => (change, held),
+                // Gone since, or a link, which neither Claude nor keel
+                // writes there.
+                Ok(Loaded::Change(..) | Loaded::Gone) => continue,
+                Ok(Loaded::TooLarge) => {
+                    if let Some(state) = peer.folders.lock().unwrap().get_mut(to.folder) {
+                        state.skipped.insert(found.path);
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    eprintln!("tether hub: the mirror could not read a file: {err:#}");
+                    continue;
+                }
+            };
+            if self.holds(peer, to.folder, &found.path) == Some(Holds::Whole(held)) {
+                continue;
+            }
+            let size = found.path.len() + compressed(&change);
+            if batch.size + size > BATCH && !batch.changes.is_empty() {
+                self.send_folder_batch(peer, to, std::mem::take(&mut batch))?;
+            }
+            batch.size += size;
+            batch.changes.push(change);
+            batch.sent.push((found.path, Some(Holds::Whole(held))));
+        }
+        if !batch.changes.is_empty() {
+            self.send_folder_batch(peer, to, batch)?;
+        }
+        Ok(())
+    }
+
+    /// Adds what the laptop lacks of the growing file `found` to `batch`,
+    /// sending batches as they fill: the whole lines past the length its
+    /// copy has, or the file whole, in pieces, when it is fresh or its
+    /// copy is longer. A file the hub knows nothing of is asked about with
+    /// an empty append at its length, which the laptop answers with its
+    /// own when they differ.
+    fn send_growth(
+        &self,
+        peer: &Peer,
+        to: &Unit,
+        found: &Found,
+        batch: &mut FolderBatch,
+    ) -> Result<(), Sent> {
+        let full = Path::new(to.folder).join(&found.path);
+        let Some(end) = folders::whole_lines(&full)? else {
+            return Ok(());
+        };
+        let held = match self.holds(peer, to.folder, &found.path) {
+            _ if found.fresh => None,
+            Some(Holds::Len(len)) if len <= end => Some(len),
+            Some(Holds::Len(_) | Holds::Whole(_)) => None,
+            None => {
+                let size = found.path.len();
+                if batch.size + size > BATCH && !batch.changes.is_empty() {
+                    self.send_folder_batch(peer, to, std::mem::take(batch))?;
+                }
+                batch.size += size;
+                batch.changes.push(Change::Append {
+                    path: found.path.clone(),
+                    offset: end,
+                    data: Blob(folders::pack(&[]).map_err(anyhow::Error::from)?),
+                });
+                batch.sent.push((found.path.clone(), Some(Holds::Len(end))));
+                return Ok(());
+            }
+        };
+        // None: the copy is replaced, the first piece put in its place whole.
+        let mut at = held.unwrap_or(0);
+        let mut whole = held.is_none();
+        while at < end || whole {
+            let Some(bytes) = folders::piece(&full, at, end)? else {
+                return Ok(());
+            };
+            let len = bytes.len() as u64;
+            let data = Blob(folders::pack(&bytes).map_err(anyhow::Error::from)?);
+            let size = found.path.len() + data.0.len();
+            if batch.size + size > BATCH && !batch.changes.is_empty() {
+                let refused = self.send_folder_batch(peer, to, std::mem::take(batch))?;
+                // Its copy is not the length it was sent for, so the rest
+                // waits for the next round, from the length it has.
+                if refused.contains(&found.path) {
+                    return Ok(());
+                }
+            }
+            batch.size += size;
+            batch.changes.push(if whole {
+                Change::File {
+                    path: found.path.clone(),
+                    data,
+                    exec: false,
+                }
+            } else {
+                Change::Append {
+                    path: found.path.clone(),
+                    offset: at,
+                    data,
+                }
+            });
+            at += len;
+            whole = false;
+            batch.sent.push((found.path.clone(), Some(Holds::Len(at))));
+            if len == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends a batch, records what the laptop now holds, and returns the
+    /// paths of the appends it did not apply, which go again from the
+    /// length it has.
+    fn send_folder_batch(
+        &self,
+        peer: &Peer,
+        to: &Unit,
+        batch: FolderBatch,
+    ) -> Result<BTreeSet<String>, Sent> {
+        let slot = peer.slots.take();
+        let result = ask(
+            &peer.link,
+            Request::MirrorFolder {
+                repo: to.source.to_owned(),
+                tree: to.tree.to_owned(),
+                folder: to.folder.to_owned(),
+                changes: batch.changes,
+            },
+        );
+        drop(slot);
+        let mut folders = peer.folders.lock().unwrap();
+        let Some(state) = folders.get_mut(to.folder) else {
+            return result.map(|_| BTreeSet::new());
+        };
+        let ack = match result {
+            Ok(ack) => ack,
+            Err(err) => {
+                // What the laptop holds of each is no longer known, so each
+                // is asked about when it next changes.
+                for (path, _) in batch.sent {
+                    state.sent.remove(&path);
+                }
+                return Err(err);
+            }
+        };
+        for (path, holds) in batch.sent {
+            state.skipped.remove(&path);
+            match holds {
+                Some(holds) => state.sent.insert(path, holds),
+                None => state.sent.remove(&path),
+            };
+        }
+        let mut refused = BTreeSet::new();
+        for Length { path, len } in ack.lengths {
+            state.sent.insert(path.clone(), Holds::Len(len));
+            state.pending.insert(PathBuf::from(&path));
+            refused.insert(path);
+        }
+        Ok(refused)
     }
 
     /// Answers `tether bench`'s probe once a laptop with the mirror on holds
@@ -585,7 +1046,7 @@ impl Server {
             if sent.as_ref() == Some(&source) {
                 continue;
             }
-            let result = send(&peer.link, &source, &haves);
+            let result = send(peer, &source, &haves);
             let mut repos = peer.repos.lock().unwrap();
             let sync = repos.entry(key.to_owned()).or_default();
             match result {
@@ -594,9 +1055,11 @@ impl Server {
                     sync.sent = Some(Arc::clone(&source));
                     sync.trees = trees;
                     drop(repos);
-                    // Files saved before a tree was in place there go now.
+                    // Files saved before a tree was in place there go now,
+                    // and its folders' first copies.
                     for tree in &source.repo.trees {
                         self.kick_files(peer, &tree.path);
+                        self.kick_folders(peer, &tree.path);
                     }
                     continue;
                 }
@@ -669,7 +1132,7 @@ impl Server {
             return ack;
         }
         let sources: Vec<Arc<Source>> = self.repos.lock().unwrap().values().cloned().collect();
-        let files: HashMap<String, (bool, Vec<String>)> = peer
+        let mut files: HashMap<String, (bool, Vec<String>)> = peer
             .files
             .lock()
             .unwrap()
@@ -681,6 +1144,18 @@ impl Server {
                 )
             })
             .collect();
+        // A tree's folders count as its files, each left behind by its
+        // whole path, as it lies outside the tree.
+        for (folder, state) in peer.folders.lock().unwrap().iter() {
+            let (stale, skipped) = files.entry(state.tree.clone()).or_default();
+            *stale |= state.stale;
+            skipped.extend(
+                state
+                    .skipped
+                    .iter()
+                    .map(|path| Path::new(folder).join(path).display().to_string()),
+            );
+        }
         for source in sources {
             let (busy, there) = {
                 let repos = peer.repos.lock().unwrap();
@@ -746,6 +1221,33 @@ impl From<anyhow::Error> for Sent {
     }
 }
 
+/// The tree's folder a batch goes to, with the tree and its repository.
+struct Unit<'a> {
+    source: &'a str,
+    tree: &'a str,
+    folder: &'a str,
+}
+
+/// A batch of a folder's changes on its way to a laptop.
+#[derive(Default)]
+struct FolderBatch {
+    changes: Vec<Change>,
+    /// What the laptop holds of each path once it takes the batch, `None`
+    /// once it is removed.
+    sent: Vec<(String, Option<Holds>)>,
+    /// The compressed bytes so far.
+    size: usize,
+}
+
+/// The bytes a change carries.
+fn compressed(change: &Change) -> usize {
+    match change {
+        Change::File { data, .. } | Change::Append { data, .. } => data.0.len(),
+        Change::Link { target, .. } => target.len(),
+        Change::Removed { .. } => 0,
+    }
+}
+
 /// A batch of files on its way to a laptop.
 #[derive(Default)]
 struct Batch {
@@ -771,10 +1273,10 @@ fn ask(link: &Link, request: Request) -> Result<Ack, Sent> {
     }
 }
 
-/// Sends `source` to the laptop on `link`, with a bundle of what it lacks
-/// beyond `haves`, and returns its trees as the laptop then has them.
-fn send(link: &Link, source: &Source, haves: &[String]) -> Result<Vec<TreeStatus>, Sent> {
-    let request = |request: Request| ask(link, request);
+/// Sends `source` to `peer`, with a bundle of what it lacks beyond
+/// `haves`, and returns its trees as the laptop then has them.
+fn send(peer: &Peer, source: &Source, haves: &[String]) -> Result<Vec<TreeStatus>, Sent> {
+    let request = |request: Request| ask(&peer.link, request);
     let tips = source.tips();
     let mut len = 0;
     if !tips.iter().all(|tip| haves.contains(tip)) {
@@ -791,6 +1293,7 @@ fn send(link: &Link, source: &Source, haves: &[String]) -> Result<Vec<TreeStatus
                     break;
                 }
                 let size = data.len() as u64;
+                let _slot = peer.slots.take();
                 request(Request::MirrorPiece {
                     repo: source.repo.source.clone(),
                     offset: len,

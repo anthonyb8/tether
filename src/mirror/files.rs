@@ -29,10 +29,10 @@ use crate::protocol::{Blob, Change, Hash};
 /// How long the files stay quiet before a burst of saves is sent, so an
 /// editor's write-then-rename, or a formatter's pass over a folder, goes as
 /// one.
-const QUIET: Duration = Duration::from_millis(200);
+pub(super) const QUIET: Duration = Duration::from_millis(200);
 /// The longest a burst waits, so a build that never stops writing still
 /// sends each second, well inside the 2 s a save has to reach the laptop.
-const CEILING: Duration = Duration::from_secs(1);
+pub(super) const CEILING: Duration = Duration::from_secs(1);
 /// The most a file may be once compressed: larger ones are left behind and
 /// named in `tether mirror status`.
 pub const MAX_FILE: usize = 32 * 1024 * 1024;
@@ -416,7 +416,7 @@ pub fn read(tree: &Path, path: &str) -> Result<Loaded> {
 
 /// `file`'s bytes compressed, and their hash, in one pass, or `None` once
 /// they pass [`MAX_FILE`] compressed, reading no further.
-fn pack(file: impl io::Read) -> io::Result<Option<(Vec<u8>, Hash)>> {
+pub(super) fn pack(file: impl io::Read) -> io::Result<Option<(Vec<u8>, Hash)>> {
     let over = Cell::new(false);
     let failed = Cell::new(None);
     let mut hasher = blake3::Hasher::new();
