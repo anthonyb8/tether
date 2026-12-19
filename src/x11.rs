@@ -64,6 +64,9 @@ const MAX_SENDING: usize = 8;
 const MAX_TARGETS: usize = 64 * 1024;
 /// Where X11 servers listen on this machine, XWayland among them.
 const SOCKETS: &str = "/tmp/.X11-unix";
+/// How long a socket that refuses is given to start listening before it
+/// counts as one a server left behind.
+const LISTENING: Duration = Duration::from_secs(2);
 /// What a cookie in an Xauthority file is for.
 const COOKIE: &[u8] = b"MIT-MAGIC-COOKIE-1";
 
@@ -252,9 +255,11 @@ impl Display {
     }
 }
 
-/// Waits for `socket` to appear, waking on nothing else. Before the first X
-/// server since boot even its directory may not be there, so that is waited
-/// for first, in the directory above, for it cannot be watched before.
+/// Waits for `socket` to appear and take connections, waking on nothing else
+/// once one left by a server since gone has refused for [`LISTENING`]. Before
+/// the first X server since boot even its directory may not be there, so that
+/// is waited for first, in the directory above, for it cannot be watched
+/// before.
 fn wait(socket: &Path) -> anyhow::Result<()> {
     let dir = socket.parent().context("the socket has no directory")?;
     let name = socket.file_name().context("the socket has no name")?;
@@ -268,7 +273,25 @@ fn wait(socket: &Path) -> anyhow::Result<()> {
     inotify::wait_for(
         dir,
         |created| created == name,
-        || UnixStream::connect(socket).is_ok(),
+        // A server binds its socket, which is all inotify sees, and only then
+        // listens on it, so one found refusing may be a moment from taking
+        // connections, with nothing more to wake on when it does. One still
+        // refusing after that was left by a server since gone, and the next
+        // one makes it anew. This runs once the directory is watched, so a
+        // socket made meanwhile still wakes the wait.
+        || {
+            let until = Instant::now() + LISTENING;
+            while socket.exists() {
+                if UnixStream::connect(socket).is_ok() {
+                    return true;
+                }
+                if Instant::now() >= until {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            false
+        },
     )
 }
 
@@ -1134,5 +1157,86 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name:?} taken"));
             assert!(why.contains("is not a display"), "{name:?}: {why}");
         }
+    }
+
+    /// An X server binds its socket, which is when inotify sees it created,
+    /// and only then listens on it; a wait that lands in between must still
+    /// end once the server listens, as no second creation will come.
+    #[test]
+    fn a_wait_ends_once_a_socket_made_before_its_server_listens_takes_connections() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = std::env::temp_dir().join(format!("tether-x11-wait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("X5");
+        let _ = std::fs::remove_file(&socket);
+
+        // SAFETY: socket returns a new descriptor, which OwnedFd then owns.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: an all-zero sockaddr_un is valid, and the path written
+        // into it is shorter than sun_path.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let path = socket.as_os_str().as_bytes();
+        assert!(path.len() < addr.sun_path.len());
+        for (to, from) in addr.sun_path.iter_mut().zip(path) {
+            *to = *from as libc::c_char;
+        }
+        let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        // SAFETY: addr is a sockaddr_un of the length given.
+        let bound = unsafe { libc::bind(fd.as_raw_fd(), (&raw const addr).cast(), len) };
+        assert_eq!(bound, 0, "{}", std::io::Error::last_os_error());
+
+        let (done, waited) = std::sync::mpsc::channel();
+        {
+            let socket = socket.clone();
+            thread::spawn(move || done.send(wait(&socket).map_err(|e| format!("{e:#}"))));
+        }
+        thread::sleep(Duration::from_millis(300));
+        // SAFETY: fd is a bound socket this test owns.
+        assert_eq!(unsafe { libc::listen(fd.as_raw_fd(), 1) }, 0);
+
+        let ended = waited.recv_timeout(Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(&dir);
+        ended
+            .expect("the wait did not end once the server listened")
+            .expect("the wait failed");
+    }
+
+    /// A socket left by a server since gone refuses for good, so a wait
+    /// finding one sleeps until the next server makes it anew, which it does
+    /// by removing the old one and binding its own.
+    #[test]
+    fn a_wait_on_a_socket_left_by_a_dead_server_ends_once_a_new_server_makes_it() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("tether-x11-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("X6");
+        let _ = std::fs::remove_file(&socket);
+        drop(UnixListener::bind(&socket).unwrap());
+        assert!(socket.exists());
+
+        let (done, waited) = std::sync::mpsc::channel();
+        {
+            let socket = socket.clone();
+            thread::spawn(move || done.send(wait(&socket).map_err(|e| format!("{e:#}"))));
+        }
+        let early = waited.recv_timeout(LISTENING + Duration::from_millis(500));
+
+        std::fs::remove_file(&socket).unwrap();
+        let _server = UnixListener::bind(&socket).unwrap();
+        let ended = waited.recv_timeout(Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            early.is_err(),
+            "the wait ended while only the old socket was there: {early:?}"
+        );
+        ended
+            .expect("the wait did not end once a new server made the socket")
+            .expect("the wait failed");
     }
 }
