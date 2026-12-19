@@ -121,31 +121,37 @@ pub enum Request {
     /// stops sending them at once rather than at the next join.
     MirrorWriting { writing: Vec<Writing> },
     /// Sent by a laptop handing back trees of the repository whose git
-    /// directory on the server is `repo`: its branches, and how each of
-    /// `trees` stood when it was taken over. Answered with
-    /// [`Ack::compared`], how the server's branches and trees stand now,
-    /// from which the laptop tells which side changed each; and sent again
-    /// once its changes are across, to check they landed.
+    /// directory on the server is `repo`: its branches, how each of `trees`
+    /// stood when it was taken over, and the path of every worktree of its
+    /// copy, `made`. Answered with [`Ack::compared`], how the server's
+    /// branches and trees stand now, from which the laptop tells which side
+    /// changed each, and whether each of `made` the server lacks is free
+    /// there; and sent again once its changes are across, to check they
+    /// landed.
     MirrorCompare {
         repo: String,
         branches: Vec<Ref>,
         trees: Vec<Since>,
+        made: Vec<String>,
     },
     /// Sent by a laptop handing back trees of `repo`, once a bundle of the
     /// commits the server lacks, `bundle` bytes long, is spooled there by
     /// [`Request::MirrorPiece`]s, and the trees' files are held there by
     /// [`Request::MirrorFiles`] and [`Request::MirrorFolder`]: the hub
-    /// moves each branch in `moves`, puts each of `trees` on its branch and
-    /// commit, and writes the files held for it, having first saved the
-    /// server's own state of each the laptop's version wins over. Until
-    /// then nothing in the trees changes, so a handback cut off part way
-    /// leaves the server as it was. Answered with [`Handback::handed`],
-    /// saying where what was saved went.
+    /// moves or makes each branch in `moves`, puts each of `trees` on its
+    /// branch and commit, makes each of `made` as a worktree, and writes
+    /// the files held for each, having first saved the server's own state
+    /// of each the laptop's version wins over. Until then nothing in the
+    /// trees changes, so a handback cut off part way leaves the server as
+    /// it was, and a tree or branch made by one that fails part way is
+    /// removed again. Answered with [`Handback::handed`], saying where what
+    /// was saved went.
     MirrorReturn {
         repo: String,
         bundle: u64,
         moves: Vec<Move>,
         trees: Vec<Returning>,
+        made: Vec<Made>,
     },
     /// `tether handback`, asked of the `tether connect` running on the
     /// laptop on its socket, which hands every tree taken over back to the
@@ -487,6 +493,19 @@ pub struct Entry {
 pub struct Compared {
     pub branches: Vec<Tip>,
     pub trees: Vec<Stood>,
+    /// Each path a compare named in `made` that is not a tree the server
+    /// has, whoever writes it, so one the laptop made; a path left out is
+    /// not made, and the laptop leaves it alone unless it took it over.
+    pub made: Vec<Place>,
+}
+
+/// A path on the server where a laptop made a tree during a takeover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    pub tree: String,
+    /// What holds it on the server, so the tree cannot be made there;
+    /// `None` when it is free.
+    pub taken: Option<String>,
 }
 
 /// A local branch on the server.
@@ -529,7 +548,8 @@ pub struct Busy {
 }
 
 /// A branch a laptop moved while it was the writer, to move on the
-/// server only while it still names `from`.
+/// server only while it still names `from`; one it made, whose `from` is
+/// all zeros, is made only where the server has no branch of its name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Move {
     /// Its full name, such as `refs/heads/main`.
@@ -556,13 +576,24 @@ pub struct Returning {
     pub seen: Stood,
 }
 
+/// A tree a laptop made while it was the writer, at a path the server
+/// lacks, to make there as a worktree on its branch, or detached at its
+/// commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Made {
+    pub tree: String,
+    pub head: String,
+    pub branch: Option<String>,
+}
+
 /// What became of a tree handed back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Handed {
     pub tree: String,
     /// Why it is still the laptop's, `None` once the server has it back.
     pub left: Option<String>,
-    /// Where the side whose version lost was saved, a line each.
+    /// Where the side whose version lost was saved, or how a tree made on
+    /// the laptop was made on the server, a line each.
     pub saved: Vec<String>,
 }
 

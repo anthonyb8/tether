@@ -54,6 +54,11 @@ pub struct Taken {
     /// it was cut off, or a bundle of its repository was.
     pub behind: bool,
     pub baseline: Baseline,
+    /// Whether this laptop made it during the takeover, at a path the
+    /// server lacked, as handing it back records it just before it is made
+    /// there, with how it stands then as its baseline.
+    #[serde(default)]
+    pub made: bool,
 }
 
 /// A tree as it stood when it was taken over.
@@ -215,6 +220,7 @@ pub fn takeover(force: bool) -> Result<()> {
                     last_contact,
                     behind,
                     baseline,
+                    made: false,
                 },
             );
         }

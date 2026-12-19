@@ -12,13 +12,21 @@
 //! Until then nothing in the tree changes, so a handback cut off part way
 //! is run again as if it never began.
 //!
-//! Every object id and branch name the laptop sends is checked before git
-//! sees it, and passed after `--end-of-options` where git takes that, so
-//! none is read as an option or as another line of `update-ref --stdin`.
+//! A tree the laptop made during the takeover, at a path the server lacks,
+//! is made here with `git worktree add` in the same go, after every check,
+//! with a branch the laptop made, which is made only where the server has
+//! none of its name; a tree or branch made by a return that then fails is
+//! removed again. Its files and folders are held and written as any other
+//! tree's.
+//!
+//! Every object id, branch name and path the laptop sends is checked before
+//! git sees it, and passed after `--end-of-options` where git takes that,
+//! so none is read as an option or as another line of `update-ref --stdin`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail};
@@ -28,7 +36,7 @@ use super::laptop;
 use super::server::Source;
 use super::{ancestor, branches, check, git, git_in, run, run_with};
 use crate::config;
-use crate::protocol::{Busy, Change, Holding, Move, Ref, Returning, Since, Stood, Tip};
+use crate::protocol::{Busy, Change, Holding, Made, Move, Ref, Returning, Since, Stood, Tip};
 
 /// The most of a command line a busy process is named by.
 const COMMAND: usize = 80;
@@ -104,20 +112,31 @@ pub fn hold(repo: &str, tree: &str, changes: &Held, templates: &[String]) -> Res
         .with_context(|| format!("could not write {}", file.display()))
 }
 
-/// Writes the changes held for the tree at `tree`, a tree of `repo`, in
-/// the order they came.
-fn write_held(repo: &str, tree: &str, templates: &[String]) -> Result<()> {
+/// The changes held for the tree at `tree`, a tree of `repo`, in the order
+/// they came.
+fn held_changes(repo: &str, tree: &str) -> Result<Vec<Held>> {
     let dir = held(repo)?.join(id(tree));
     let mut files: Vec<PathBuf> = match fs::read_dir(&dir) {
         Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err).with_context(|| format!("could not read {}", dir.display())),
     };
     files.sort();
-    for file in files {
-        let bytes =
-            fs::read(&file).with_context(|| format!("could not read {}", file.display()))?;
-        match postcard::from_bytes::<Held>(&bytes)? {
+    files
+        .iter()
+        .map(|file| {
+            let bytes =
+                fs::read(file).with_context(|| format!("could not read {}", file.display()))?;
+            Ok(postcard::from_bytes::<Held>(&bytes)?)
+        })
+        .collect()
+}
+
+/// Writes the changes held for the tree at `tree`, a tree of `repo`, in
+/// the order they came.
+fn write_held(repo: &str, tree: &str, templates: &[String]) -> Result<()> {
+    for held in held_changes(repo, tree)? {
+        match held {
             Held::Files(changes) => laptop::change_files(Path::new(tree), &changes)?,
             Held::Folder { folder, changes } => {
                 let (root, _) = in_folders(tree, &folder, templates)?;
@@ -176,6 +195,26 @@ fn full(name: &str) -> Result<()> {
     }
 }
 
+/// Fails unless `tree` is an absolute path written plainly, with no `.`,
+/// `..` or doubled or trailing `/`, so the path checked is the one git is
+/// given and the one the server's trees are named by.
+fn plain(tree: &str) -> Result<()> {
+    let path = Path::new(tree);
+    let rebuilt: PathBuf = path.components().collect();
+    let plain = path
+        .components()
+        .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
+    if !path.is_absolute() || !plain || rebuilt.as_os_str() != path.as_os_str() {
+        bail!("{tree:?} is not a plain absolute path");
+    }
+    Ok(())
+}
+
+/// Whether `oid` is all zeros, as the `from` of a branch the laptop made.
+fn zero(oid: &str) -> bool {
+    oid.bytes().all(|b| b == b'0')
+}
+
 /// Fails unless what a laptop says of a tree at the takeover is made of
 /// object ids, branch names and paths git can be given.
 fn since_ok(since: &Since) -> Result<()> {
@@ -200,21 +239,29 @@ fn since_ok(since: &Since) -> Result<()> {
 
 /// Fails unless a compare a laptop asks names only object ids, branches
 /// and paths git can be given.
-pub fn compare_ok(branches: &[Ref], trees: &[Since]) -> Result<()> {
+pub fn compare_ok(branches: &[Ref], trees: &[Since], made: &[String]) -> Result<()> {
     for tip in branches {
         full(&tip.name)?;
         oid(&tip.oid)?;
     }
+    made.iter().try_for_each(|tree| plain(tree))?;
     trees.iter().try_for_each(since_ok)
 }
 
-/// Fails unless a return a laptop asks names only object ids and branches
-/// git can be given.
-pub fn return_ok(moves: &[Move], trees: &[Returning]) -> Result<()> {
+/// Fails unless a return a laptop asks names only object ids, branches and
+/// paths git can be given.
+pub fn return_ok(moves: &[Move], trees: &[Returning], made: &[Made]) -> Result<()> {
     for moved in moves {
         full(&moved.name)?;
         oid(&moved.from)?;
         oid(&moved.to)?;
+    }
+    for tree in made {
+        plain(&tree.tree)?;
+        oid(&tree.head)?;
+        if let Some(name) = &tree.branch {
+            branch(name)?;
+        }
     }
     for tree in trees {
         oid(&tree.head)?;
@@ -285,6 +332,148 @@ pub fn missing(tree: &str, why: &str) -> Stood {
         files: String::new(),
         changed: Vec::new(),
         folders: Vec::new(),
+    }
+}
+
+/// Where on this server a laptop may make a tree.
+pub struct Ground<'a> {
+    /// The server's home, which every tree is inside.
+    pub home: &'a Path,
+    /// The mirror's roots, which every tree is below.
+    pub roots: &'a [PathBuf],
+    /// Each tree the server mirrors, with the repository it is a tree of.
+    pub known: Vec<(PathBuf, String)>,
+}
+
+/// What holds the path `tree` on this server, so the tree a laptop made
+/// there cannot be made here, `None` when it is free: missing, an empty
+/// folder, or a worktree of the repository at `dir` whose folder is gone.
+/// A path outside the `ground`'s home or below none of its roots, a root
+/// itself, one in a `.git` folder, or one below a link, a file, a tree the
+/// server knows, a registered worktree or a folder holding a `.git`, is
+/// held too, so git never makes a tree where a link leads nor inside
+/// another checkout.
+pub fn taken(dir: &Path, tree: &str, ground: &Ground) -> Option<String> {
+    let path = Path::new(tree);
+    if plain(tree).is_err() || !laptop::in_home(path, ground.home) {
+        return Some("it is not a plain path inside the server's home".into());
+    }
+    if path
+        .components()
+        .any(|part| matches!(part, Component::Normal(name) if name.eq_ignore_ascii_case(".git")))
+    {
+        return Some("it is inside a .git folder".into());
+    }
+    if ground.roots.iter().any(|root| root == path) {
+        return Some("it is one of the server's mirror roots".into());
+    }
+    let Some(root) = ground
+        .roots
+        .iter()
+        .find(|root| path.starts_with(root) && path != root.as_path())
+    else {
+        let roots: Vec<String> = ground
+            .roots
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect();
+        return Some(format!(
+            "it is outside the server's mirror roots, {}",
+            roots.join(", ")
+        ));
+    };
+    let registered = match laptop::worktrees(dir) {
+        Ok(trees) => trees,
+        Err(err) => {
+            return Some(format!(
+                "could not list the repository's worktrees: {err:#}"
+            ));
+        }
+    };
+    // Each folder above it from the root down; the root itself is the
+    // user's to place, as a link if they like.
+    let below = path
+        .parent()
+        .and_then(|parent| parent.strip_prefix(root).ok());
+    let mut at = root.clone();
+    let mut above = vec![(at.clone(), true)];
+    for part in below.into_iter().flat_map(Path::components) {
+        at.push(part);
+        above.push((at.clone(), false));
+    }
+    for (at, is_root) in above {
+        if let Some((_, repo)) = ground.known.iter().find(|(known, _)| *known == at) {
+            return Some(format!(
+                "{} above it is the server's tree of {repo}",
+                at.display()
+            ));
+        }
+        if registered.iter().any(|wt| wt.path == at) {
+            return Some(format!(
+                "{} above it is a registered worktree of this repository",
+                at.display()
+            ));
+        }
+        match fs::symlink_metadata(&at) {
+            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            Err(err) => return Some(format!("could not look at {}: {err}", at.display())),
+            Ok(_) if is_root => {}
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Some(format!("{} above it is a link", at.display()));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Some(format!("{} above it is a file", at.display()));
+            }
+            Ok(_) => {}
+        }
+        if let Some(what) = git_at(dir, &at) {
+            return Some(format!("{} above it holds {what}", at.display()));
+        }
+    }
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Some(format!("could not look at it: {err}")),
+        Ok(meta) if meta.file_type().is_symlink() => return Some("a link is there".into()),
+        Ok(meta) if !meta.is_dir() => return Some("a file is there".into()),
+        Ok(_) => match fs::read_dir(path).map(|mut entries| entries.next().is_some()) {
+            Err(err) => return Some(format!("could not read it: {err}")),
+            Ok(true) => {
+                return Some(git_at(dir, path).map_or_else(
+                    || "a folder with files in it is there".into(),
+                    |what| format!("{what} is there"),
+                ));
+            }
+            // An empty folder git fills, unless a worktree is registered
+            // there, which would need git told to take it over.
+            Ok(false) if registered.iter().any(|wt| wt.path == path) => {
+                return Some(
+                    "a worktree of this repository is registered there, its folder empty".into(),
+                );
+            }
+            Ok(false) => {}
+        },
+    }
+    if registered.iter().any(|wt| wt.path == path && wt.locked) {
+        return Some(
+            "a locked worktree of this repository is registered there, with its folder gone".into(),
+        );
+    }
+    None
+}
+
+/// What the `.git` in the folder at `path` makes it, `None` when it has
+/// none.
+fn git_at(dir: &Path, path: &Path) -> Option<String> {
+    match fs::symlink_metadata(path.join(".git")) {
+        Ok(meta) if meta.is_file() => Some(match super::watch::repo_of(path) {
+            Some(repo) if dir.canonicalize().is_ok_and(|dir| dir == repo) => {
+                "the server's worktree of this repository".into()
+            }
+            Some(repo) => format!("a worktree of {}", repo.display()),
+            None => "a worktree of a repository the server cannot find".into(),
+        }),
+        Ok(_) => Some("a git repository".into()),
+        Err(_) => None,
     }
 }
 
@@ -513,20 +702,27 @@ fn point(root: &Path, branch: Option<&str>, head: &str) -> Result<()> {
 }
 
 /// Puts each of `trees`, trees of `source` handed back by a laptop, on its
-/// branch and commit, and writes the files held for it. First each must
-/// stand as the laptop last saw it, unless the laptop's version wins over
-/// the server's, which is saved; then the laptop's commits come from
-/// `bundle`, when there is one, and each branch in `moves` moves while it
-/// still names what the laptop saw. Where any tree's branch or commit is
-/// not as the laptop says, nothing changes. Returns, for each tree, where
-/// what was saved went.
+/// branch and commit, makes each of `made` as a worktree where its path is
+/// free under `home` and `roots`, and writes the files held for each.
+/// First each of `trees` must stand as the laptop last saw it, unless the
+/// laptop's version wins over the server's, which is saved; then the
+/// laptop's commits come from `bundle`, when there is one, and each branch
+/// in `moves` moves while it still names what the laptop saw, or is made
+/// where the server has none of its name. Where any tree's branch or
+/// commit is not as the laptop says, nothing changes; where a later step
+/// fails, each tree made goes again, and each branch moved or made goes
+/// back, but one a tree already written is on. Returns, for each tree,
+/// where what was saved went.
+#[allow(clippy::too_many_arguments)]
 pub fn give_back(
     source: &Source,
     repo: &str,
     bundle: Option<&Path>,
     moves: &[Move],
     trees: &[Returning],
+    made: &[Made],
     templates: &[String],
+    ground: &Ground,
 ) -> Result<Vec<(String, Vec<String>)>> {
     let at = crate::state::now();
     let mut before = Vec::new();
@@ -545,6 +741,14 @@ pub fn give_back(
         }
         before.push((super::head_of(root)?, super::branch_of(root)?));
     }
+    for tree in made {
+        if source.has_tree(&tree.tree) {
+            bail!("the server has a tree at {} already", tree.tree);
+        }
+        if let Some(why) = taken(&source.dir, &tree.tree, ground) {
+            bail!("{} cannot be made on the server: {why}", tree.tree);
+        }
+    }
     if let Some(bundle) = bundle {
         // Objects only; the branches move below, each only from where the
         // laptop saw it.
@@ -555,7 +759,11 @@ pub fn give_back(
 
     // Where each branch will be once the moves are made, checked whole
     // before anything moves.
-    let handed: BTreeSet<&str> = trees.iter().map(|tree| tree.tree.as_str()).collect();
+    let handed: BTreeSet<&str> = trees
+        .iter()
+        .map(|tree| tree.tree.as_str())
+        .chain(made.iter().map(|tree| tree.tree.as_str()))
+        .collect();
     let worktrees = laptop::worktrees(&source.dir)?;
     let elsewhere = |branch: &str| {
         worktrees.iter().find(|tree| {
@@ -578,7 +786,14 @@ pub fn give_back(
                 other.path.display()
             );
         }
-        if tips.get(branch) != Some(&moved.from) {
+        let made_here = zero(&moved.from);
+        if made_here {
+            // Made on the laptop: made here only where no branch of its
+            // name is, which `update-ref` checks again as it makes it.
+            if tips.contains_key(branch) {
+                bail!("the server has a branch {branch} too, made since this laptop compared");
+            }
+        } else if tips.get(branch) != Some(&moved.from) {
             bail!("{branch} moved on the server since this laptop compared it");
         }
         if commit(&source.dir, &moved.to).as_deref() != Some(moved.to.as_str()) {
@@ -589,7 +804,7 @@ pub fn give_back(
         let kept = trees.iter().zip(&before).any(|(tree, (head, on))| {
             tree.save && on.as_deref() == Some(branch) && *head == moved.from
         });
-        if !kept && !ancestor(&source.dir, &moved.from, &moved.to)? {
+        if !made_here && !kept && !ancestor(&source.dir, &moved.from, &moved.to)? {
             bail!("moving {branch} on the server would lose commits made there");
         }
         updates.push_str(&format!(
@@ -598,14 +813,50 @@ pub fn give_back(
         ));
         tips.insert(branch.to_owned(), moved.to.clone());
     }
-    for tree in trees {
-        match &tree.branch {
+    let wanted = trees
+        .iter()
+        .map(|tree| (&tree.tree, &tree.head, &tree.branch))
+        .chain(
+            made.iter()
+                .map(|tree| (&tree.tree, &tree.head, &tree.branch)),
+        );
+    // A tree made goes on a branch no tree has checked out, one handed back
+    // included, as git would let `--force` put it on one.
+    let mut made_on = BTreeSet::new();
+    for tree in made {
+        let Some(branch) = &tree.branch else {
+            continue;
+        };
+        if let Some(other) = worktrees
+            .iter()
+            .find(|wt| wt.branch.as_ref() == Some(branch))
+        {
+            bail!(
+                "{branch}, which {} would be made on, is checked out at {} on the server",
+                tree.tree,
+                other.path.display()
+            );
+        }
+        if let Some(other) = trees
+            .iter()
+            .find(|other| other.branch.as_ref() == Some(branch))
+        {
+            bail!(
+                "{branch}, which {} would be made on, is where {} goes",
+                tree.tree,
+                other.tree
+            );
+        }
+        if !made_on.insert(branch) {
+            bail!("more than one tree would be made on {branch}");
+        }
+    }
+    for (tree, head, on) in wanted {
+        match on {
             Some(branch) => {
-                if tips.get(branch) != Some(&tree.head) {
+                if tips.get(branch) != Some(head) {
                     bail!(
-                        "{} would be on {branch} at {}, but {branch} is at {} on the server",
-                        tree.tree,
-                        tree.head,
+                        "{tree} would be on {branch} at {head}, but {branch} is at {} on the server",
                         tips.get(branch).map_or("nothing", String::as_str)
                     );
                 }
@@ -617,16 +868,15 @@ pub fn give_back(
                 }
             }
             None => {
-                if commit(&source.dir, &tree.head).as_deref() != Some(tree.head.as_str()) {
-                    bail!(
-                        "the server lacks {}, where {} would be",
-                        tree.head,
-                        tree.tree
-                    );
+                if commit(&source.dir, head).as_deref() != Some(head.as_str()) {
+                    bail!("the server lacks {head}, where {tree} would be");
                 }
             }
         }
     }
+    // Before anything changes, so a return that fails puts back each file
+    // it wrote in the folders of a tree it made.
+    let befores = snapshot(repo, made, templates)?;
 
     let mut saved = Vec::new();
     for tree in trees.iter().filter(|tree| tree.save) {
@@ -655,31 +905,298 @@ pub fn give_back(
             updates.as_bytes(),
         )?;
     }
-    for (tree, before) in trees.iter().zip(before) {
-        let root = Path::new(&tree.tree);
-        point(root, tree.branch.as_deref(), &tree.head)?;
-        let after = (super::head_of(root)?, super::branch_of(root)?);
-        if after.0 != tree.head {
-            // Back as it was, so the tree is never left on the laptop's
-            // branch at another commit.
-            let _ = point(root, before.1.as_deref(), &before.0);
-            bail!(
-                "{} is at {} on the server, not {}",
-                tree.tree,
-                after.0,
-                tree.head
+    let mut making = Vec::new();
+    let mut written = BTreeSet::new();
+    // The tree pointed at its branch whose files are not yet written, and
+    // where it was, so a branch made for it never goes while it names it.
+    let mut pointed: Option<(&Path, (String, Option<String>))> = None;
+    let landed = (|| -> Result<()> {
+        for tree in made {
+            making.push(make(&source.dir, tree, ground)?);
+        }
+        for (tree, before) in trees.iter().zip(before) {
+            let root = Path::new(&tree.tree);
+            pointed = Some((root, before.clone()));
+            point(root, tree.branch.as_deref(), &tree.head)?;
+            let after = (super::head_of(root)?, super::branch_of(root)?);
+            if after.0 != tree.head {
+                // Back as it was, so the tree is never left on the laptop's
+                // branch at another commit.
+                let _ = point(root, before.1.as_deref(), &before.0);
+                bail!(
+                    "{} is at {} on the server, not {}",
+                    tree.tree,
+                    after.0,
+                    tree.head
+                );
+            }
+            if after != before {
+                // The index only: the laptop's working files follow.
+                run(git()
+                    .arg("-C")
+                    .arg(root)
+                    .args(["read-tree", "--reset", "HEAD"]))?;
+            }
+            written.extend(tree.branch.clone());
+            pointed = None;
+            write_held(repo, &tree.tree, templates)?;
+        }
+        made.iter()
+            .try_for_each(|tree| write_held(repo, &tree.tree, templates))
+    })();
+    if let Err(err) = landed {
+        unmake(&source.dir, &making);
+        restore(&befores);
+        if let Some((root, (head, on))) = pointed {
+            let back = point(root, on.as_deref(), &head).and_then(|()| {
+                run(git()
+                    .arg("-C")
+                    .arg(root)
+                    .args(["read-tree", "--reset", "HEAD"]))
+                .map(drop)
+            });
+            if let Err(back) = back {
+                eprintln!(
+                    "tether hub: could not put {} back after a handback failed: {back:#}",
+                    root.display()
+                );
+            }
+        }
+        // Each branch goes back where it was, or goes when it was made,
+        // unless a tree already written is on it, which has the laptop's
+        // version now.
+        let undo: String = moves
+            .iter()
+            .filter(|moved| {
+                let branch = moved.name.strip_prefix("refs/heads/").unwrap_or_default();
+                !written.contains(branch)
+            })
+            .map(|moved| {
+                if zero(&moved.from) {
+                    format!("delete {} {}\n", moved.name, moved.to)
+                } else {
+                    format!("update {} {} {}\n", moved.name, moved.from, moved.to)
+                }
+            })
+            .collect();
+        if !undo.is_empty()
+            && let Err(undo) = run_with(
+                git_in(&source.dir).args(["update-ref", "--stdin"]),
+                undo.as_bytes(),
+            )
+        {
+            eprintln!(
+                "tether hub: could not put {repo}'s branches back after a handback failed: {undo:#}"
             );
         }
-        if after != before {
-            // The index only: the laptop's working files follow.
-            run(git()
-                .arg("-C")
-                .arg(root)
-                .args(["read-tree", "--reset", "HEAD"]))?;
-        }
-        write_held(repo, &tree.tree, templates)?;
+        return Err(err);
     }
     Ok(saved)
+}
+
+/// A tree made for a laptop, and what was made with it, so it can go
+/// again.
+struct Making {
+    path: PathBuf,
+    /// Whether an empty folder was there before, which is put back.
+    empty: bool,
+    /// The folders above it made for it, outermost first.
+    parents: Vec<PathBuf>,
+}
+
+/// Makes `made` as a worktree of the repository at `dir`, at a path
+/// [`taken`] finds free in `ground`, with each folder above it that is
+/// missing.
+fn make(dir: &Path, made: &Made, ground: &Ground) -> Result<Making> {
+    let path = Path::new(&made.tree);
+    // Again, just before git writes there, so what changed since the
+    // checks is seen.
+    if let Some(why) = taken(dir, &made.tree, ground) {
+        bail!("{} cannot be made on the server: {why}", made.tree);
+    }
+    let root = ground
+        .roots
+        .iter()
+        .find(|root| path.starts_with(root) && path != root.as_path())
+        .with_context(|| format!("{} is outside the server's mirror roots", made.tree))?;
+    // In place of this repository's own registration whose folder is gone
+    // and which is not locked, which git otherwise refuses; never more, as
+    // `--force` also lets git check out a branch another tree has.
+    let stale = laptop::worktrees(dir)?
+        .iter()
+        .any(|tree| tree.path == path && !tree.locked)
+        && fs::symlink_metadata(path).is_err_and(|err| err.kind() == ErrorKind::NotFound);
+    let mut making = Making {
+        path: path.to_path_buf(),
+        empty: fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()),
+        parents: Vec::new(),
+    };
+    // Made here rather than by git, so each goes again with the tree.
+    let mut at = root.clone();
+    let below = path
+        .parent()
+        .and_then(|parent| parent.strip_prefix(root).ok());
+    for part in below.into_iter().flat_map(Path::components) {
+        at.push(part);
+        match fs::create_dir(&at) {
+            Ok(()) => making.parents.push(at.clone()),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                unmake(dir, &[making]);
+                return Err(err).with_context(|| format!("could not create {}", at.display()));
+            }
+        }
+    }
+    let mut add = git_in(dir);
+    add.args(["worktree", "add", "--quiet"]);
+    if stale {
+        add.arg("--force");
+    }
+    match &made.branch {
+        Some(branch) => add.args(["--end-of-options", &made.tree, branch]),
+        None => add.args(["--detach", "--end-of-options", &made.tree, &made.head]),
+    };
+    let added = run(&mut add).and_then(|_| {
+        let now = (super::head_of(path)?, super::branch_of(path)?);
+        if now != (made.head.clone(), made.branch.clone()) {
+            bail!("{} was made at {}, not {}", made.tree, now.0, made.head);
+        }
+        Ok(())
+    });
+    if let Err(err) = added {
+        unmake(dir, &[making]);
+        return Err(err);
+    }
+    Ok(making)
+}
+
+/// Removes each tree in `making` from the repository at `dir`, and each
+/// folder made for it, putting back an empty folder that was there.
+fn unmake(dir: &Path, making: &[Making]) {
+    let registered = laptop::worktrees(dir).unwrap_or_default();
+    for tree in making.iter().rev() {
+        if registered.iter().any(|wt| wt.path == tree.path) {
+            let mut remove = git_in(dir);
+            remove
+                .args(["worktree", "remove", "--force"])
+                .arg(&tree.path);
+            if let Err(err) = run(&mut remove) {
+                eprintln!(
+                    "tether hub: could not remove {}, made for a handback that failed: {err:#}",
+                    tree.path.display()
+                );
+            }
+        }
+        if tree.empty {
+            let _ = fs::create_dir(&tree.path);
+        }
+        for parent in tree.parents.iter().rev() {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+}
+
+/// A file in a folder of a tree made for a laptop, as it was before the
+/// changes held for it were written, so a return that fails puts it back.
+struct Before {
+    file: PathBuf,
+    was: Was,
+    /// The folders above it that were missing, innermost first.
+    missing: Vec<PathBuf>,
+}
+
+/// What was at a file's path before a return wrote it.
+enum Was {
+    Nothing,
+    /// A file, copied to this path.
+    File(PathBuf),
+    /// A link, to this target.
+    Link(PathBuf),
+    /// Anything else, which no change writes over, so it is left as it is.
+    Other,
+}
+
+/// How each file the changes held for `made`, trees of `repo`, touch in
+/// their folders stands now, a file's copy kept with what is held.
+fn snapshot(repo: &str, made: &[Made], templates: &[String]) -> Result<Vec<Before>> {
+    let mut touched = BTreeSet::new();
+    for tree in made {
+        for held in held_changes(repo, &tree.tree)? {
+            let Held::Folder { folder, changes } = held else {
+                continue;
+            };
+            let (root, _) = in_folders(&tree.tree, &folder, templates)?;
+            for change in &changes {
+                let (Change::File { path, .. }
+                | Change::Link { path, .. }
+                | Change::Removed { path }
+                | Change::Append { path, .. }) = change;
+                touched.insert(laptop::inside(&root, path)?.0);
+            }
+        }
+    }
+    let aside = held(repo)?.join("before");
+    let mut befores = Vec::new();
+    for (n, file) in touched.into_iter().enumerate() {
+        let mut missing = Vec::new();
+        let mut at = file.parent();
+        while let Some(dir) = at
+            && fs::symlink_metadata(dir).is_err()
+        {
+            missing.push(dir.to_path_buf());
+            at = dir.parent();
+        }
+        let was = match fs::symlink_metadata(&file) {
+            Err(err) if err.kind() == ErrorKind::NotFound => Was::Nothing,
+            Err(err) => {
+                return Err(err).with_context(|| format!("could not look at {}", file.display()));
+            }
+            Ok(meta) if meta.file_type().is_symlink() => Was::Link(fs::read_link(&file)?),
+            Ok(meta) if meta.is_file() => {
+                fs::create_dir_all(&aside)
+                    .with_context(|| format!("could not create {}", aside.display()))?;
+                let copy = aside.join(format!("{n:08}"));
+                fs::copy(&file, &copy)
+                    .with_context(|| format!("could not copy {}", file.display()))?;
+                Was::File(copy)
+            }
+            Ok(_) => Was::Other,
+        };
+        befores.push(Before { file, was, missing });
+    }
+    Ok(befores)
+}
+
+/// Puts each file in `befores` back as it was, and removes each folder
+/// made above one.
+fn restore(befores: &[Before]) {
+    for before in befores {
+        if matches!(before.was, Was::Other) {
+            continue;
+        }
+        let file = &before.file;
+        let put = match fs::remove_file(file) {
+            Err(err) if err.kind() != ErrorKind::NotFound => Err(err),
+            _ => match &before.was {
+                Was::File(copy) => fs::copy(copy, file).map(drop),
+                Was::Link(target) => std::os::unix::fs::symlink(target, file),
+                Was::Nothing | Was::Other => Ok(()),
+            },
+        };
+        if let Err(err) = put {
+            eprintln!(
+                "tether hub: could not put {} back after a handback failed: {err}",
+                file.display()
+            );
+        }
+    }
+    // Innermost first, each only once empty.
+    let mut missing: Vec<&PathBuf> = befores.iter().flat_map(|b| &b.missing).collect();
+    missing.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+    missing.dedup();
+    for dir in missing {
+        let _ = fs::remove_dir(dir);
+    }
 }
 
 /// The folder of the tree at `tree` that `path` is in, of those this

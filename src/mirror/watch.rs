@@ -261,7 +261,7 @@ fn walk(
 }
 
 /// The git directory of the repository whose worktree `tree` is.
-fn repo_of(tree: &Path) -> Option<PathBuf> {
+pub(super) fn repo_of(tree: &Path) -> Option<PathBuf> {
     let link = fs::read_to_string(tree.join(".git")).ok()?;
     let admin = tree.join(link.trim_end().strip_prefix("gitdir: ")?);
     let common = fs::read_to_string(admin.join("commondir")).ok()?;

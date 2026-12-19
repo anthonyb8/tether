@@ -29,6 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
@@ -635,28 +636,47 @@ pub(super) struct Worktree {
     pub path: PathBuf,
     pub oid: String,
     pub branch: Option<String>,
+    /// Whether it is locked, which keeps git from adding a tree in place of
+    /// it once its folder is gone.
+    pub locked: bool,
 }
 
 pub(super) fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
-    let out = run(git_in(dir).args(["worktree", "list", "--porcelain", "-z"]))?;
+    let mut cmd = git_in(dir);
+    cmd.args(["worktree", "list", "--porcelain", "-z"]);
+    let out = cmd.output().context("could not run git")?;
+    super::check(&cmd, &out)?;
     let mut trees = Vec::new();
     // Records end with an empty field; the bare repository's own is skipped.
-    for record in out.split("\0\0") {
+    for record in out
+        .stdout
+        .split(|&b| b == 0)
+        .collect::<Vec<_>>()
+        .split(|field| field.is_empty())
+    {
         let mut tree = Worktree {
             path: PathBuf::new(),
             oid: String::new(),
             branch: None,
+            locked: false,
         };
         let mut bare = false;
-        for field in record.split('\0') {
-            if let Some(path) = field.strip_prefix("worktree ") {
-                tree.path = PathBuf::from(path);
-            } else if let Some(oid) = field.strip_prefix("HEAD ") {
+        for &raw in record {
+            // A path is kept as its bytes, so one that is not UTF-8 is seen
+            // as it is rather than as another path.
+            if let Some(path) = raw.strip_prefix(b"worktree ") {
+                tree.path = PathBuf::from(std::ffi::OsStr::from_bytes(path));
+                continue;
+            }
+            let field = String::from_utf8_lossy(raw);
+            if let Some(oid) = field.strip_prefix("HEAD ") {
                 oid.clone_into(&mut tree.oid);
             } else if let Some(branch) = field.strip_prefix("branch refs/heads/") {
                 tree.branch = Some(branch.to_owned());
             } else if field == "bare" {
                 bare = true;
+            } else if field == "locked" || field.starts_with("locked ") {
+                tree.locked = true;
             }
         }
         if !bare && !tree.path.as_os_str().is_empty() {

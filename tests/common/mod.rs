@@ -532,12 +532,14 @@ pub mod wire {
             repo: String,
             branches: Vec<Ref>,
             trees: Vec<Since>,
+            made: Vec<String>,
         },
         MirrorReturn {
             repo: String,
             bundle: u64,
             moves: Vec<Move>,
             trees: Vec<Returning>,
+            made: Vec<Made>,
         },
         MirrorHandback {
             keep: Option<Keep>,
@@ -578,6 +580,13 @@ pub mod wire {
     pub struct Compared {
         pub branches: Vec<Tip>,
         pub trees: Vec<Stood>,
+        pub made: Vec<Place>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Place {
+        pub tree: String,
+        pub taken: Option<String>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -622,6 +631,13 @@ pub mod wire {
         pub aside: Vec<String>,
         pub since: Since,
         pub seen: Stood,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Made {
+        pub tree: String,
+        pub head: String,
+        pub branch: Option<String>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

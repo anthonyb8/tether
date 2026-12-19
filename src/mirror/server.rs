@@ -51,7 +51,7 @@ use crate::hub::answer;
 use crate::link::{Failed, Link};
 use crate::protocol::{
     Ack, Blob, Change, Compared, Handback, Handed, Hash, Have, Held, Holding, Kept, Kind, Length,
-    Repo, Request, TreeState, TreeStatus, Writing,
+    Place, Repo, Request, TreeState, TreeStatus, Writing,
 };
 
 /// A file larger than this is read once the files before it are sent, as
@@ -80,6 +80,11 @@ pub struct Source {
 }
 
 impl Source {
+    /// Whether it has a tree at `tree` under the roots.
+    pub(super) fn has_tree(&self, tree: &str) -> bool {
+        self.repo.trees.iter().any(|t| t.path == tree)
+    }
+
     /// Every commit the laptop must have.
     fn tips(&self) -> Vec<String> {
         let mut tips: Vec<String> = self
@@ -1488,7 +1493,7 @@ impl Server {
     }
 
     /// Answers a request of a handback from the laptop on `link`, for a
-    /// repository and its trees it took over, never another.
+    /// repository and its trees it took over or made, never another.
     pub fn handback(self: &Arc<Self>, link: &Arc<Link>, request: Request) -> Ack {
         let Some(peer) = self.peer(link) else {
             return Ack::error("the server's mirror has not asked this laptop about the mirror");
@@ -1498,7 +1503,8 @@ impl Server {
                 repo,
                 branches,
                 trees,
-            } => landing::compare_ok(&branches, &trees)
+                made,
+            } => landing::compare_ok(&branches, &trees, &made)
                 .and_then(|()| self.giving(&peer, &repo, &[]))
                 .and_then(|source| {
                     // Each handback begins with a compare, so what one that
@@ -1515,9 +1521,23 @@ impl Server {
                             }
                         })
                         .collect();
+                    let made = made
+                        .into_iter()
+                        // A tree the server has, whoever writes it, was not
+                        // made on the laptop.
+                        .filter(|tree| !source.has_tree(tree))
+                        .map(|tree| Place {
+                            taken: self.taken(&source, &tree),
+                            tree,
+                        })
+                        .collect();
                     Ok(Ack {
                         handback: Some(Box::new(Handback {
-                            compared: Some(Compared { branches, trees }),
+                            compared: Some(Compared {
+                                branches,
+                                trees,
+                                made,
+                            }),
                             handed: Vec::new(),
                         })),
                         ..Ack::ok()
@@ -1532,9 +1552,10 @@ impl Server {
                 bundle,
                 moves,
                 trees,
+                made,
             } => {
                 let paths: Vec<&str> = trees.iter().map(|tree| tree.tree.as_str()).collect();
-                landing::return_ok(&moves, &trees)
+                landing::return_ok(&moves, &trees, &made)
                     .and_then(|()| self.giving(&peer, &repo, &paths))
                     .and_then(|source| {
                         let spool = landing::spool(&repo)?;
@@ -1546,20 +1567,39 @@ impl Server {
                         }
                         // What it writes the hub does not watch for until the
                         // laptop says it is done.
-                        peer.applying
-                            .lock()
-                            .unwrap()
-                            .extend(paths.iter().map(|path| (*path).to_owned()));
+                        peer.applying.lock().unwrap().extend(
+                            paths
+                                .iter()
+                                .map(|path| (*path).to_owned())
+                                .chain(made.iter().map(|tree| tree.tree.clone())),
+                        );
                         let given = landing::give_back(
                             &source,
                             &repo,
                             (bundle > 0).then_some(spool.as_path()),
                             &moves,
                             &trees,
+                            &made,
                             &self.templates,
+                            &self.ground(),
                         );
                         let _ = landing::forget(&repo);
                         let given = given?;
+                        // The laptop writes each tree it made until it says
+                        // otherwise, as it does those it took over, so the hub
+                        // sends nothing of them meanwhile and its next compare
+                        // says how they stand.
+                        {
+                            let mut writing = peer.writing.lock().unwrap();
+                            for tree in &made {
+                                if !writing.iter().any(|w| w.tree == tree.tree) {
+                                    writing.push(Writing {
+                                        repo: repo.clone(),
+                                        tree: tree.tree.clone(),
+                                    });
+                                }
+                            }
+                        }
                         // Read again as a walk would, so what the hub sends
                         // from now, first of all once the laptop says it is
                         // done, names the branches and HEADs that just moved.
@@ -1586,7 +1626,7 @@ impl Server {
                 tree,
                 changes,
             } => self
-                .giving(&peer, &repo, &[&tree])
+                .holding(&peer, &repo, &tree)
                 .and_then(|_| {
                     let held = landing::Held::Files(changes);
                     landing::hold(&repo, &tree, &held, &self.templates)
@@ -1598,7 +1638,7 @@ impl Server {
                 folder,
                 changes,
             } => self
-                .giving(&peer, &repo, &[&tree])
+                .holding(&peer, &repo, &tree)
                 .and_then(|_| {
                     let held = landing::Held::Folder { folder, changes };
                     landing::hold(&repo, &tree, &held, &self.templates)
@@ -1639,11 +1679,54 @@ impl Server {
             if !taken {
                 anyhow::bail!("this laptop did not take over {tree}");
             }
-            if !source.repo.trees.iter().any(|t| t.path == *tree) {
+            if !source.has_tree(tree) {
                 anyhow::bail!("{tree} is not a tree under the server's mirror roots");
             }
         }
         Ok(source)
+    }
+
+    /// The repository `repo`, when `peer` took over a tree of it and `tree`
+    /// is one of them, or a path the server lacks where a tree `peer` made
+    /// can be made, whose files are held until its return.
+    fn holding(&self, peer: &Peer, repo: &str, tree: &str) -> Result<Arc<Source>> {
+        let source = self.giving(peer, repo, &[])?;
+        if source.has_tree(tree) {
+            return self.giving(peer, repo, &[tree]);
+        }
+        if let Some(why) = self.taken(&source, tree) {
+            anyhow::bail!("{tree} cannot be made on the server: {why}");
+        }
+        Ok(source)
+    }
+
+    /// What holds `tree` on this server, so a tree of `source` made there on
+    /// a laptop cannot be made here; `None` when it is free.
+    fn taken(&self, source: &Source, tree: &str) -> Option<String> {
+        landing::taken(&source.dir, tree, &self.ground())
+    }
+
+    /// Where on this server a laptop may make a tree: inside its home,
+    /// below a root, and never inside a tree the mirror knows.
+    fn ground(&self) -> landing::Ground<'_> {
+        let known = self
+            .repos
+            .lock()
+            .unwrap()
+            .values()
+            .flat_map(|source| {
+                source
+                    .repo
+                    .trees
+                    .iter()
+                    .map(|tree| (PathBuf::from(&tree.path), source.repo.source.clone()))
+            })
+            .collect();
+        landing::Ground {
+            home: Path::new(&self.home),
+            roots: &self.roots,
+            known,
+        }
     }
 
     /// Each tree the mirror sends `peer`, and how far behind its copy is.

@@ -19,12 +19,19 @@
 //!   `refs/tether/kept/` and its folders' changed files copied aside; this
 //!   laptop's are removed only once the server writes the tree again.
 //!
-//! A tree a process on the server still works in stays here, and so does
-//! one on a branch made here, and every tree of a repository with a tree or
-//! branch made here, as the mirror would remove those once the repository
-//! is the server's again. Once every tree handed back has landed, the
-//! laptop clears them from its takeover and tells the hub, which writes
-//! them from then and catches the laptop's copies up.
+//! A tree made here, any worktree of the copy at a path the server lacks,
+//! is made there as a worktree of the server's repository, on its branch
+//! or detached, and its files that differ from HEAD and its folders' files
+//! cross whole; a branch made here is made there where the server has none
+//! of its name. Those go only with every tree of their repository, as the
+//! mirror removes any tree or branch the server lacks once the repository
+//! is the server's again: when one tree stays here, or a path is taken on
+//! the server, every tree of the repository stays.
+//!
+//! A tree a process on the server still works in stays here. Once every
+//! tree handed back has landed, the laptop clears them from its takeover
+//! and tells the hub, which writes them from then and catches the laptop's
+//! copies up.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -36,12 +43,12 @@ use std::process::Stdio;
 use anyhow::{Context, Result, bail};
 
 use super::laptop;
-use super::takeover::{self, Taken};
+use super::takeover::{self, Baseline, Folder, Taken};
 use super::{BATCH, CHUNK, PIECE, Settings, ancestor, git_in, run, run_with};
 use crate::link::{Failed, Link};
 use crate::protocol::{
-    Ack, Blob, Change, Entry, Handed, Hash, Holding, Keep, Kept, Move, Ref, Request, Returning,
-    Since, Stood, Tip,
+    Ack, Blob, Change, Entry, Handed, Hash, Holding, Keep, Kept, Made, Move, Ref, Request,
+    Returning, Since, Stood, Tip,
 };
 use crate::state;
 
@@ -271,7 +278,7 @@ pub(super) fn hand_back(link: &Link, keep: Option<Keep>) -> Result<Vec<Handed>> 
     }
     let mut outcomes: BTreeMap<String, Outcome> = BTreeMap::new();
     for (repo, trees) in repos {
-        let handed = hand_repo(link, repo, &trees, keep, &settings, &record);
+        let handed = hand_repo(link, repo, &trees, keep, &settings);
         match handed {
             Ok(handed) => outcomes.extend(handed),
             Err(err) => {
@@ -371,14 +378,14 @@ pub(super) fn hand_back(link: &Link, keep: Option<Keep>) -> Result<Vec<Handed>> 
 }
 
 /// Hands back `trees`, those taken over of the repository whose git
-/// directory on the server is `repo`, and says what became of each.
+/// directory on the server is `repo`, and the trees and branches of it
+/// made here, and says what became of each tree.
 fn hand_repo(
     link: &Link,
     repo: &str,
     trees: &[(&str, &Taken)],
     keep: Option<Keep>,
     settings: &Settings,
-    record: &takeover::Takeover,
 ) -> Result<BTreeMap<String, Outcome>> {
     let copy = laptop::repo_dir(repo)?;
     let mut outcomes = BTreeMap::new();
@@ -387,21 +394,7 @@ fn hand_repo(
     for &(tree, taken) in trees {
         let read = laptop::ours(repo, tree).and_then(|()| {
             let now = Now::here(tree, settings)?;
-            let since = Since {
-                tree: tree.to_owned(),
-                head: taken.baseline.head.clone(),
-                branch: taken.baseline.branch.clone(),
-                files: taken.baseline.tree.clone(),
-                outside: outside(&copy, &taken.baseline.head, &taken.baseline.tree)
-                    .context("could not read how it stood at the takeover")?,
-                folders: holdings(&Now::then(taken).folders),
-                since: taken
-                    .last_contact
-                    .unwrap_or(taken.at)
-                    .min(taken.at)
-                    .saturating_sub(SLACK),
-            };
-            Ok((now, since))
+            Ok((now, since_of(&copy, tree, taken)?))
         });
         match read {
             Ok((now, tree_since)) => {
@@ -417,6 +410,25 @@ fn hand_repo(
         return Ok(outcomes);
     }
     let ours = super::branches(&copy)?;
+    // Each worktree of the copy whose folder is here, so the server names
+    // those it lacks, which were made here; one whose folder is gone holds
+    // nothing to lose. One whose path the link cannot carry keeps its
+    // repository here, as the mirror would remove it once the server writes
+    // the repository again.
+    let mut worktrees = Vec::new();
+    let mut uncarried = Vec::new();
+    for tree in laptop::worktrees(&copy)? {
+        if fs::symlink_metadata(&tree.path).is_err() {
+            continue;
+        }
+        match tree.path.to_str() {
+            Some(path) => worktrees.push(path.to_owned()),
+            None => uncarried.push(format!(
+                "the tree at {}, whose path is not UTF-8",
+                tree.path.display()
+            )),
+        }
+    }
     let ack = ask(
         link,
         Request::MirrorCompare {
@@ -429,6 +441,7 @@ fn hand_repo(
                 })
                 .collect(),
             trees: since.clone(),
+            made: worktrees,
         },
     )?;
     let compared = ack
@@ -441,25 +454,65 @@ fn hand_repo(
         .map(|tip| (tip.name.as_str(), tip))
         .collect();
 
+    // Trees made here, at paths the server lacks, even one taken over
+    // that the server removed since: each is made there where its path is
+    // free, and one whose path is taken there stays, named with what holds
+    // it. A worktree the server does not name it has, so it is not made
+    // here, and one not taken over is left alone.
+    let mut made: BTreeMap<&str, Now> = BTreeMap::new();
+    for place in &compared.made {
+        let tree = place.tree.as_str();
+        here.remove(tree);
+        since.retain(|since| since.tree != tree);
+        let outcome = match &place.taken {
+            Some(why) => Outcome::left(format!(
+                "made on this laptop, but the server's {tree} is taken: {why}; it stays with this laptop, as does the rest of its repository, until that is cleared"
+            )),
+            None => match laptop::ours(repo, tree).and_then(|()| Now::here(tree, settings)) {
+                Ok(now) => {
+                    made.insert(tree, now);
+                    outcomes.remove(tree);
+                    continue;
+                }
+                Err(err) => Outcome::left(format!(
+                    "made on this laptop, but could not be read here: {err:#}"
+                )),
+            },
+        };
+        outcomes.insert(tree.to_owned(), outcome);
+    }
+
     // What the mirror would remove once the repository is the server's
-    // again: trees and branches made here, and branches moved on both.
+    // again: branches moved on both.
     let on_trees: BTreeSet<&str> = here
         .values()
+        .chain(made.values())
         .filter_map(|now| now.branch.as_deref())
         .collect();
-    let mut at_risk: Vec<String> = laptop::worktrees(&copy)?
-        .into_iter()
-        .filter_map(|tree| tree.path.to_str().map(str::to_owned))
-        .filter(|path| !record.has_tree(path))
-        .map(|path| format!("the tree at {path}, made on this laptop"))
-        .collect();
+    let mut at_risk: Vec<String> = uncarried;
     let mut moves: BTreeMap<String, Move> = BTreeMap::new();
     let mut loose = BTreeSet::new();
+    let mut new: Vec<String> = compared
+        .made
+        .iter()
+        .map(|place| format!("the tree at {}", place.tree))
+        .collect();
     for branch in &ours {
         let name = format!("refs/heads/{}", branch.name);
         let Some(tip) = tips.get(name.as_str()) else {
+            // Made here: made on the server only where it has no branch of
+            // its name, which an old value of zeros asks of it.
+            new.push(format!("branch {}", branch.name));
+            moves.insert(
+                name.clone(),
+                Move {
+                    name,
+                    from: "0".repeat(branch.oid.len()),
+                    to: branch.oid.clone(),
+                },
+            );
             if !on_trees.contains(branch.name.as_str()) {
-                at_risk.push(format!("branch {}, made on this laptop", branch.name));
+                loose.insert(branch.name.clone());
             }
             continue;
         };
@@ -505,6 +558,20 @@ fn hand_repo(
             .unwrap_or_else(|err| Outcome::left(format!("{err:#}")));
         outcomes.insert(tree.to_owned(), outcome);
     }
+    for (&tree, now) in &made {
+        let outcome = match settle(tree, now, &tips, &moves) {
+            Some(why) => Outcome::left(why),
+            None => Outcome {
+                fate: Fate::Send {
+                    now: Box::new(now.clone()),
+                    save: false,
+                },
+                saved: Vec::new(),
+                remove: Vec::new(),
+            },
+        };
+        outcomes.insert(tree.to_owned(), outcome);
+    }
 
     // A branch moved here moves on the server only where no tree it is
     // checked out in there stays as it is.
@@ -538,20 +605,63 @@ fn hand_repo(
         .collect();
     moves.retain(|name, _| wanted.contains(name));
 
+    // What was made here goes only once no tree of its repository stays
+    // here, as the repository is the server's again then, and the mirror
+    // would remove a tree or branch made here that did not go; so until
+    // then every tree of it stays, each that would have gone named with
+    // what holds it.
+    let staying: Vec<String> = outcomes
+        .iter()
+        .filter_map(|(tree, outcome)| match &outcome.fate {
+            Fate::Left(why) => Some(format!("{tree} stays: {why}")),
+            _ => None,
+        })
+        .chain(at_risk.iter().cloned())
+        .collect();
+    if !new.is_empty() && !staying.is_empty() {
+        let why = format!(
+            "its repository has {} made on this laptop, which go to the server only with every tree of it, and {}; run tether handback again once that is cleared",
+            new.join(", "),
+            staying.join("; ")
+        );
+        for outcome in outcomes.values_mut() {
+            if !matches!(outcome.fate, Fate::Left(_)) {
+                *outcome = Outcome::left(why.clone());
+            }
+        }
+        return Ok(outcomes);
+    }
     // Once no tree of it stays here, the repository is the server's again,
-    // and what was made here would go; so every tree of it stays.
+    // and a branch moved on both would go; so every tree of it stays.
     let stays = outcomes
         .values()
         .any(|outcome| matches!(outcome.fate, Fate::Left(_)));
     if !at_risk.is_empty() && !stays {
         let why = format!(
-            "its repository has work on this laptop that handback does not carry yet: {}; it stays with this laptop",
+            "its repository has work on this laptop that handback cannot carry: {}; it stays with this laptop",
             at_risk.join(", ")
         );
         return Ok(trees
             .iter()
             .map(|(tree, _)| ((*tree).to_owned(), Outcome::left(why.clone())))
             .collect());
+    }
+
+    // Recorded as taken over before they cross, so a handback cut off once
+    // the server has them finds them there next time as any other tree,
+    // and the laptop goes on writing them meanwhile.
+    let mut again = BTreeMap::new();
+    if !made.is_empty() {
+        let _turn = laptop::take_turn(true)?;
+        let mut record = takeover::load()?;
+        for (&tree, now) in &made {
+            let was = record.trees.get(tree).is_some_and(|taken| !taken.made);
+            let taken = taken_now(repo, now, !was);
+            since.push(since_of(&copy, tree, &taken)?);
+            record.trees.insert(tree.to_owned(), taken);
+            again.insert(tree.to_owned(), was);
+        }
+        laptop::write_json(&takeover::path()?, &record)?;
     }
 
     let sending: Vec<String> = outcomes
@@ -567,6 +677,7 @@ fn hand_repo(
         repo,
         &copy,
         &sending,
+        &again,
         &mut outcomes,
         &compared.trees,
         &since,
@@ -595,6 +706,7 @@ fn hand_repo(
             repo: repo.to_owned(),
             branches: Vec::new(),
             trees: check,
+            made: Vec::new(),
         },
     );
     let stood = ack.and_then(|ack| {
@@ -654,13 +766,6 @@ fn decide(
             processes.join(", ")
         )));
     }
-    if let Some(branch) = &now.branch
-        && !tips.contains_key(format!("refs/heads/{branch}").as_str())
-    {
-        return Ok(Outcome::left(format!(
-            "on {branch}, a branch made on this laptop, which handback does not carry yet"
-        )));
-    }
     let then = Now::then(taken);
     let there = Now::there(stood);
     if there == *now || *now == then {
@@ -682,9 +787,11 @@ fn decide(
         Some(Keep::Server) => return keep_server(tree, now, &then),
         Some(Keep::Laptop) => {}
     }
-    if let Some(branch) = &now.branch {
+    // A branch made here has no tip on the server, and its move makes it.
+    if let Some(branch) = &now.branch
+        && let Some(tip) = tips.get(format!("refs/heads/{branch}").as_str())
+    {
         let name = format!("refs/heads/{branch}");
-        let tip = tips[name.as_str()];
         let moved_here = moves.contains_key(&name);
         if tip.oid != now.head && !moved_here {
             // Moved on the server too: only the tree's own commits there,
@@ -720,6 +827,86 @@ fn decide(
         saved: Vec::new(),
         remove: Vec::new(),
     })
+}
+
+/// Why the tree at `tree`, made here and standing as `now`, cannot be made
+/// on the server, given the server's branches, `tips`, and the `moves`
+/// that go with it; `None` when it can.
+fn settle(
+    tree: &str,
+    now: &Now,
+    tips: &BTreeMap<&str, &Tip>,
+    moves: &BTreeMap<String, Move>,
+) -> Option<String> {
+    let branch = now.branch.as_ref()?;
+    let name = format!("refs/heads/{branch}");
+    // A branch made here is made on the server by its move.
+    let tip = tips.get(name.as_str())?;
+    let at = moves
+        .get(&name)
+        .map_or(tip.oid.as_str(), |moved| moved.to.as_str());
+    if at != now.head {
+        return Some(format!(
+            "made on this laptop on {branch}, which moved on the server too since the takeover, which handback does not merge"
+        ));
+    }
+    tip.checked_out
+        .iter()
+        .find(|path| *path != tree)
+        .map(|path| {
+            format!("made on this laptop on {branch}, which is checked out at {path} on the server")
+        })
+}
+
+/// How the tree at `tree` stood when `taken` recorded it, as the server is
+/// told it.
+fn since_of(copy: &Path, tree: &str, taken: &Taken) -> Result<Since> {
+    Ok(Since {
+        tree: tree.to_owned(),
+        head: taken.baseline.head.clone(),
+        branch: taken.baseline.branch.clone(),
+        files: taken.baseline.tree.clone(),
+        outside: outside(copy, &taken.baseline.head, &taken.baseline.tree)
+            .context("could not read how it stood at the takeover")?,
+        folders: holdings(&Now::then(taken).folders),
+        since: taken
+            .last_contact
+            .unwrap_or(taken.at)
+            .min(taken.at)
+            .saturating_sub(SLACK),
+    })
+}
+
+/// A record of a tree of `repo` taken over now, as it stands, `now`;
+/// `made` when this laptop made it.
+fn taken_now(repo: &str, now: &Now, made: bool) -> Taken {
+    Taken {
+        repo: repo.to_owned(),
+        at: state::now(),
+        last_contact: state::last_contact(),
+        behind: false,
+        baseline: Baseline {
+            head: now.head.clone(),
+            branch: now.branch.clone(),
+            tree: now.files.clone(),
+            folders: holdings(&now.folders)
+                .into_iter()
+                .map(|holding| Folder {
+                    folder: holding.folder,
+                    files: holding
+                        .files
+                        .into_iter()
+                        .map(|kept| takeover::File {
+                            path: kept.path,
+                            len: kept.len,
+                            hash: crate::protocol::hex(&kept.hash),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        },
+        made,
+    }
 }
 
 /// What differs in the tree `stood`, standing as `there` on the server,
@@ -811,13 +998,15 @@ fn keep_server(tree: &str, now: &Now, then: &Now) -> Result<Outcome> {
 /// Sends the server the commits it lacks for `moves` and the trees in
 /// `sending`, and their files and folders, which it holds until the last
 /// request, which writes them all in; `since` is how each stood at the
-/// takeover.
+/// takeover. Those of them in `made` were made here, and are made on the
+/// server, each `true` there when the server had it and removed it since.
 #[allow(clippy::too_many_arguments)]
 fn send(
     link: &Link,
     repo: &str,
     copy: &Path,
     sending: &[String],
+    made: &BTreeMap<String, bool>,
     outcomes: &mut BTreeMap<String, Outcome>,
     stood: &[Stood],
     since: &[Since],
@@ -826,8 +1015,20 @@ fn send(
     tips: &[Tip],
 ) -> Result<()> {
     let mut returning = Vec::new();
+    let mut making = Vec::new();
     let mut wanted: Vec<String> = moves.values().map(|moved| moved.to.clone()).collect();
     for tree in sending {
+        if made.contains_key(tree)
+            && let Some(Fate::Send { now, .. }) = outcomes.get(tree).map(|outcome| &outcome.fate)
+        {
+            wanted.push(now.head.clone());
+            making.push(Made {
+                tree: tree.clone(),
+                head: now.head.clone(),
+                branch: now.branch.clone(),
+            });
+            continue;
+        }
         let (Some(Fate::Send { now, save }), Some(stood), Some(since), Some((_, taken))) = (
             outcomes.get(tree).map(|outcome| &outcome.fate),
             stood.iter().find(|stood| stood.tree == *tree),
@@ -864,6 +1065,20 @@ fn send(
     let haves = super::present(copy, &haves)?;
     let bundle = bundle(link, repo, copy, &wanted, &haves)?;
     for tree in sending {
+        if made.contains_key(tree)
+            && let Some(Fate::Send { now, .. }) = outcomes.get(tree).map(|outcome| &outcome.fate)
+        {
+            // Made on the server from its HEAD, so each file that differs
+            // from HEAD crosses, and each in its folders whole.
+            let paths = diff(copy, &now.head, &now.files)?;
+            send_files(link, repo, tree, copy, &now.files, &paths)?;
+            let none = Now {
+                folders: Files::new(),
+                ..(**now).clone()
+            };
+            send_folders(link, repo, tree, now, &none)?;
+            continue;
+        }
         let (Some(Fate::Send { now, save }), Some(stood), Some((_, taken))) = (
             outcomes.get(tree).map(|outcome| &outcome.fate),
             stood.iter().find(|stood| stood.tree == *tree),
@@ -888,6 +1103,7 @@ fn send(
             bundle,
             moves: moves.values().cloned().collect(),
             trees: returning,
+            made: making,
         },
     )?;
     for handed in ack
@@ -897,6 +1113,18 @@ fn send(
     {
         if let Some(outcome) = outcomes.get_mut(&handed.tree) {
             outcome.saved.extend(handed.saved);
+        }
+    }
+    for (tree, &again) in made {
+        if let Some(outcome) = outcomes.get_mut(tree) {
+            outcome.saved.push(format!(
+                "{} as a plain git worktree, which treehouse has not provisioned: its ignored files, such as .env and dependencies, are not there",
+                if again {
+                    "the server no longer had it, so it was made there again"
+                } else {
+                    "made on the server"
+                }
+            ));
         }
     }
     Ok(())
