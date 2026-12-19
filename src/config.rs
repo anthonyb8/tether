@@ -93,6 +93,17 @@ pub fn cache_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".cache/tether"))
 }
 
+/// tether's durable state directory: `$XDG_STATE_HOME/tether`, else
+/// `~/.local/state/tether`, for what has to outlive a reboot, as the
+/// mirror's copies and which machine is in charge do.
+pub fn state_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(dir).join("tether"));
+    }
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".local/state/tether"))
+}
+
 /// Where tether keeps its socket and state for this login:
 /// `$XDG_RUNTIME_DIR`; without that variable, which a session started
 /// outside PAM lacks, the same `/run/user/<uid>` it would name, so every

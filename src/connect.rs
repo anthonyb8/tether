@@ -19,11 +19,22 @@ use crate::clipboard::Clipboard;
 use crate::config::Settings;
 use crate::laptop;
 use crate::link::{self, Link};
+use crate::mirror::laptop::Mirror;
 use crate::state::{self, State};
 
 /// A connection that stayed up this long was healthy, so the next drop starts
 /// the backoff from the bottom again.
 const STABLE: Duration = Duration::from_secs(30);
+
+/// How often the time the last frame arrived from the server is written
+/// down while the link is up: the time of the frame, never of the writing,
+/// so a laptop waking from sleep does not count its wake as contact.
+const CONTACT: Duration = Duration::from_secs(30);
+
+/// How long `tether takeover` waits for the server to answer ssh, all told:
+/// a server that is up answers far sooner, and one that accepted the
+/// connection but then stalls must not hold the takeover up.
+const PROBE: Duration = Duration::from_secs(10);
 
 /// The exit status a shell gives a command it cannot find: here, a server
 /// without tether installed.
@@ -39,6 +50,7 @@ pub fn connect(host: Option<String>) -> Result<()> {
     // For the life of the process, across connections, so a copy made while
     // reconnecting is still seen, and kept here.
     let clipboard = Clipboard::start(me.clone());
+    let mirror = Mirror::start();
     #[cfg(target_os = "linux")]
     match crate::screenshots::folder(settings.screenshots.clone()) {
         Ok(dir) => crate::screenshots::watch(Arc::clone(&clipboard), dir),
@@ -63,7 +75,13 @@ pub fn connect(host: Option<String>) -> Result<()> {
         state.connected_since = None;
         state::write(&state);
         let started = Instant::now();
-        let status = session(&settings, relay.then_some(me.as_str()), &state, &clipboard)?;
+        let status = session(
+            &settings,
+            relay.then_some(me.as_str()),
+            &state,
+            &clipboard,
+            &mirror,
+        )?;
         state.connected_since = None;
         state::write(&state);
         if relay && status.code() == Some(NOT_FOUND) {
@@ -96,6 +114,7 @@ fn session(
     relay: Option<&str>,
     state: &State,
     clipboard: &Arc<Clipboard>,
+    mirror: &Arc<Mirror>,
 ) -> Result<ExitStatus> {
     let mut cmd = match relay {
         // A non-interactive SSH session often lacks the PATH entries
@@ -162,7 +181,7 @@ fn session(
     };
 
     if relay.is_some() {
-        serve(&mut child, settings, said_hello, clipboard);
+        serve(&mut child, settings, said_hello, clipboard, mirror);
     } else {
         drop(said_hello);
     }
@@ -181,6 +200,7 @@ fn serve(
     settings: &Settings,
     said_hello: Sender<Option<String>>,
     clipboard: &Arc<Clipboard>,
+    mirror: &Arc<Mirror>,
 ) {
     let mut to_server = child.stdin.take().unwrap();
     let mut from_server = BufReader::new(child.stdout.take().unwrap());
@@ -206,14 +226,40 @@ fn serve(
         return;
     }
     let _ = said_hello.send(None);
+    // Kept on disk for `tether takeover`, which may run after the server
+    // and this process are both gone: the server's hello just arrived, and
+    // after it each frame it sends.
+    state::record_contact(state::now());
     let settings = settings.clone();
     let link = Link::start("laptop", to_server);
+    let (up, down) = mpsc::channel::<()>();
+    let contact = {
+        let link = Arc::clone(&link);
+        thread::spawn(move || {
+            let mut written = 0;
+            loop {
+                let ended = !matches!(down.recv_timeout(CONTACT), Err(RecvTimeoutError::Timeout));
+                let received = link.received();
+                if received > written {
+                    state::record_contact(received);
+                    written = received;
+                }
+                if ended {
+                    return;
+                }
+            }
+        })
+    };
     clipboard.connected(Some(Arc::clone(&link)));
-    let serving = Arc::clone(clipboard);
+    mirror.connected(Some(Arc::clone(&link)));
+    let (serving, mirroring) = (Arc::clone(clipboard), Arc::clone(mirror));
     link.serve(from_server, move |request| {
-        laptop::handle(request, &settings, &serving)
+        laptop::handle(request, &settings, &serving, &mirroring)
     });
     clipboard.connected(None);
+    mirror.connected(None);
+    drop(up);
+    let _ = contact.join();
 }
 
 /// Makes a signal that ends connect (Ctrl-C, a closed terminal, kill, the
@@ -260,6 +306,41 @@ fn ssh(settings: &Settings, remote: Option<&str>) -> Command {
         cmd.arg(remote);
     }
     cmd
+}
+
+/// Whether `host` answers ssh now, as `tether takeover` asks before taking
+/// over from it, with BatchMode as [`ssh`] has, so it never waits on a
+/// prompt. A server that refuses to log in counts as down, as `tether
+/// connect` could not reach it either, and so neither could the mirror.
+///
+/// It is given [`PROBE`] all told, its keepalives ending a link that goes
+/// quiet sooner, and is killed past that, which counts as no answer.
+pub fn answers(host: &str) -> bool {
+    let child = Command::new("ssh")
+        .args(["-o", "ConnectTimeout=5"])
+        .args(["-o", "ServerAliveInterval=2"])
+        .args(["-o", "ServerAliveCountMax=2"])
+        .args(["-o", "BatchMode=yes"])
+        .args([host, "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        return false;
+    };
+    let deadline = Instant::now() + PROBE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 /// Whether something accepts connections on the proxy port, which on the

@@ -81,6 +81,30 @@ pub enum Command {
         #[command(subcommand)]
         action: ClipboardAction,
     },
+    /// Check the mirror of the server's trees on the laptop
+    Mirror {
+        #[command(subcommand)]
+        action: MirrorAction,
+    },
+    /// On the laptop, while the server is down, carry on with every mirrored tree here
+    Takeover {
+        /// Take over even though the server is still reachable
+        #[arg(long)]
+        force: bool,
+    },
+    /// On the laptop, once the server is back, hand every tree taken over back to it
+    Handback {
+        /// In a tree changed on both since the takeover, the version that wins; the other is saved
+        #[arg(long, value_enum)]
+        keep: Option<Side>,
+    },
+}
+
+/// A side of the link, for `handback --keep`.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum Side {
+    Laptop,
+    Server,
 }
 
 #[derive(Debug, Subcommand)]
@@ -90,6 +114,12 @@ pub enum ClipboardAction {
     /// Share the clipboard again
     Resume,
     /// Say whether the clipboard is shared, paused or off, and why
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MirrorAction {
+    /// List each mirrored tree and how far behind the laptop's copy is
     Status,
 }
 

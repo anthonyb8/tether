@@ -10,6 +10,7 @@ mod images;
 mod inotify;
 mod laptop;
 mod link;
+mod mirror;
 mod protocol;
 mod relay;
 mod screenshots;
@@ -29,7 +30,7 @@ use std::time::Duration;
 
 use clap::Parser;
 
-use cli::{Cli, ClipboardAction, Command};
+use cli::{Cli, ClipboardAction, Command, MirrorAction, Side};
 
 fn main() -> ExitCode {
     // Run as wl-paste, wl-copy or xclip, through a link the relay made.
@@ -61,6 +62,14 @@ fn main() -> ExitCode {
             ClipboardAction::Resume => clipboard::resume(),
             ClipboardAction::Status => clipboard::status(),
         },
+        Command::Mirror { action } => match action {
+            MirrorAction::Status => mirror::status(),
+        },
+        Command::Takeover { force } => mirror::takeover::takeover(force),
+        Command::Handback { keep } => mirror::handback::handback(keep.map(|side| match side {
+            Side::Laptop => protocol::Keep::Laptop,
+            Side::Server => protocol::Keep::Server,
+        })),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

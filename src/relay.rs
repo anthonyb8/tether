@@ -127,11 +127,14 @@ fn forward(to_laptop: Option<&Arc<Link>>, upgrade: Option<&str>, request: Reques
         return Ack::error(upgrade.unwrap_or_default());
     };
     let usage = request == Request::Usage;
+    let _charge = request.is_mirror().then(crate::bench::Charge::start);
     let ack = hub::answer(link.request(request), "the laptop");
     if usage && ack.error.is_none() {
         return Ack {
-            relay_cpu_us: crate::bench::cpu_us(),
+            relay_cpu_us: crate::bench::idle_cpu_us(),
             link_bytes: Some(link.bytes()),
+            mirror_cpu_us: Some(ack.mirror_cpu_us.unwrap_or(0) + crate::bench::mirror_cpu_us()),
+            mirror_bytes: Some(link.mirror_bytes()),
             ..ack
         };
     }
@@ -140,7 +143,7 @@ fn forward(to_laptop: Option<&Arc<Link>>, upgrade: Option<&str>, request: Reques
 
 /// Sends one request to the hub and returns every answer it gives, which is
 /// none when no laptop is connected or no hub is running.
-fn answers(request: &Request) -> Result<Vec<Ack>> {
+pub fn answers(request: &Request) -> Result<Vec<Ack>> {
     let path = hub::socket_path()?;
     let Some(stream) = hub::connect(&path)? else {
         return Ok(Vec::new());
@@ -195,6 +198,12 @@ pub fn status() -> Result<()> {
         println!("connected: {laptop}, for {}", duration(since));
         if let Some(upgrade) = ack.upgrade {
             println!("{upgrade}");
+        }
+        for writing in ack.writing {
+            println!(
+                "{laptop} has taken over {}; work in it on this server blocks handing it back",
+                writing.tree
+            );
         }
     }
     // A hub answered, so this is the server.

@@ -71,12 +71,13 @@ Notifications use `notify-send` on Linux (from libnotify) and `osascript` on mac
 `open` takes only http and https URLs and waits up to 2 seconds for the laptop to confirm, so it works as `BROWSER="tether open"` and a caller can fall back when it exits 1 with `tether: no browser connected`.
 `connect` runs `tether relay` on the server over the same SSH connection, so the server needs tether installed too; without it, `connect` keeps the proxy and says so.
 The laptop and the server talk over that connection in binary frames, either side can start a request, and small messages such as a tab to open go ahead of large transfers.
-Both sides need the same release of tether: when one is older, `connect` keeps the proxy, tabs, notifications and the clipboard stay off, and `tether status` on either side names the one to upgrade.
+Both sides need the same release of tether: when one is older, `connect` keeps the proxy, tabs, notifications, the clipboard and the mirror stay off, and `tether status` on either side names the one to upgrade.
 Set `TETHER_DEBUG=1` before `tether connect --foreground` to print every frame the laptop sends and receives to stderr.
 Several laptops can be connected at once, and `tether status` lists each, the most recent first.
 The most recent gets the tabs and notifications, and the one before takes over again when it leaves.
 On the server one `tether hub` serves every connected laptop: the first laptop's relay starts it as a systemd user service started by its socket (`tether-hub.socket` and `tether-hub.service` in `~/.config/systemd/user`), or as a plain process where there is no user systemd, and it exits a moment after the last laptop leaves.
 `bench` takes about 10 seconds, or `--window <secs>` plus a moment, and prints one line per budget with what it measured for the most recent laptop: the round trip to it (median under 100 ms), idle CPU of `tether connect` on the laptop and of tether on the server, the hub and that laptop's relay together (each under 0.5%), tether's own messages on the idle link (under 1024 B a minute; ssh's keepalives are not counted), and how long 1 MB takes to cross from that laptop to the server on the link, as a screenshot's bytes do (under 1 s); it times that transfer alone, not noticing the file, reading it or saving it on the server.
+With the mirror on, it also times a file saved in a tree of its own in `~/.local/state/tether/probe` until a laptop with the mirror on has it (under 2 s), and reports the CPU and bytes the mirror used in the window on a line of its own, which the idle lines leave out, so an agent at work does not fail them.
 
 ## Share the clipboard
 
@@ -129,6 +130,107 @@ A screenshot's bytes cross as a copied image's do, by hash, so one Spectacle bot
 While `tether clipboard pause` is in effect, screenshots are still saved on the server, but not put on the clipboard.
 A screenshot over 64 MiB is not sent, and `tether connect`'s log says so; one taken while not connected stays on the machine.
 Screenshots are sent only from Linux for now: on macOS the folder is not watched.
+
+## Mirror the server's trees to the laptop
+
+Each git worktree under the server's mirror roots is kept on every connected laptop that turns the mirror on, at the same path, on the same branch or detached HEAD and at the same commit, commits never pushed included, so the laptop has them when the server is down.
+Turn it on in `~/.config/tether/mirror.toml` on the laptop:
+
+```toml
+enabled = true
+```
+
+On the server the same file can name the folders whose trees are mirrored, `roots = ["~/.treehouse"]` by default, and each tree's folders outside it that follow it, `folders = ["~/.claude/projects/{key}", "~/.local/state/keel/runs/{key}", "~/.local/state/keel/runs/archive/{key}"]` by default, where `{key}` is the tree's path with each `/` and `.` as `-`, as Claude and keel name them.
+The laptop needs the same home as the server, since each tree goes to the same path; one with another home refuses the mirror, and says so.
+
+```sh
+tether mirror status   # each mirrored tree, and whether it is in step or how far behind
+```
+
+On the server it lists each laptop and its trees; on a laptop, its own, as the server sees them, or as last updated while not connected, with when each last caught up.
+
+The server's `tether hub` watches each tree's HEAD and its repository's branches with inotify, so nothing polls, and a commit, a checkout or a new tree reaches the laptop within 2 seconds.
+Each repository goes whole each time: every local branch, not only those checked out, with its upstream, the remotes' URLs, and each tree, with a git bundle of only the commits the laptop lacks.
+Each upstream's tracking ref, such as `origin/main`, crosses too, so how far a branch is ahead of its remote reads the same on the laptop.
+A remote that is a path on the server's disk, rather than a URL to another machine, stays behind, with its tracking refs and any upstream on it.
+A repository's first copy goes as a full bundle, in pieces of 16 MiB on the link's bulk stream, so tabs and the clipboard are never held up behind it, and that copy can take a while for a large repository.
+On the laptop each repository is a repository of tether's own in `~/.local/state/tether/mirror/repos` (`$XDG_STATE_HOME/tether` when set), and each tree a worktree of it; tether never touches a clone of yours.
+When a tree's HEAD moves on the server, only its branch, HEAD and index move on the laptop, never its files; a new tree is checked out once as it is added.
+Its working files follow on their own: each file saved in a tree on the server, tracked or untracked and not ignored by git, is on the laptop at the same path within 2 seconds, and each one removed is removed there, with any folder it leaves empty.
+The hub watches every folder of each tree with inotify, leaving out the folders `.gitignore` ignores, such as `node_modules` or `target`, so nothing polls and nothing ignored ever crosses.
+A burst of saves, as a formatter or a checkout makes, goes in one batch once the files are quiet for 200 ms, or each second while they are not; a rename goes as the old path removed and the new one saved.
+Each file goes whole and compressed on the bulk stream, keeping its executable bit, and a link as a link; one saved again unchanged is not sent again.
+A file over 32 MiB once compressed is not sent, and `tether mirror status` names it.
+Each time a laptop joins, after it sleeps, loses the link or the hub restarts, its copy of each tree catches up, so only what changed while it was away crosses, at a cost that grows with the changes rather than with the trees.
+The laptop lists, for each tree, its HEAD, each file it holds outside HEAD with its BLAKE3 hash, and each file in the tree's folders with its length, read from its own disk; the hub compares that with `git status` on the server, and sends only what differs, the way a save goes.
+Files already changed on the server when the hub starts go with it, and so does a file the laptop holds outside HEAD that the server no longer has or ignores, which is removed there.
+A transcript the laptop holds goes from the length its copy has, unless the copy's first 64 KiB are not the server's, as after the session was rewritten, when it goes whole.
+A tree whose saves may have gone unseen, as when inotify dropped events, a batch failed, or a `.gitignore` changed which folders count, is marked in `tether mirror status` and caught up at once, without waiting for the laptop to join again.
+The laptop keeps only when each tree last caught up, in `~/.local/state/tether/mirror/caught-up.json`, which `tether mirror status` there shows.
+The laptop writes each file beside its place and moves it in whole, only inside a tree tether made there.
+Each tree's folders follow too, so its Claude transcripts are there for `claude --resume` and its keel run for `keel status` on the laptop, at the same paths.
+A transcript, or any `.jsonl` or `.tsv` file, only grows, so each reply sends only the whole lines added since the laptop's copy, never a line still being written.
+The laptop takes those bytes only when its copy is the length they were sent for, and says its length otherwise, so the hub sends from there, or the file whole when the copy is longer.
+Any other file, such as keel's `status.json`, goes whole each time it is written, and a file made or renamed in goes whole, in pieces of 8 MiB for a long transcript.
+A laptop's first copy of a folder carries the files written in it in the last 7 days; an older session crosses once it changes.
+When keel stops a run and moves its folder into the archive, the laptop's copy goes from the run's folder and appears in the archive.
+The laptop writes only into a folder its own `folders` name for a tree tether made there, inside its home, never through a link, and keeps the folders it makes private to you.
+A server with its own `folders` needs the same `folders` in the laptop's `mirror.toml`, or the laptop refuses them.
+A removal never makes a folder there, and a folder its removals leave empty, as a run's is once it moves to the archive, goes too.
+At most two large mirror messages, batches of files and pieces of a bundle, are on their way to a laptop at once, so a first copy of many trees holds little of the server's memory.
+A tree removed on the server is removed on the laptop too, and so is a repository whose trees under the roots are all gone, with tether's copy of it, when the laptop next joins.
+A folder at a tree's path that tether did not make, any folder whose `.git` does not point into tether's repositories, is left untouched, and `tether mirror status` names it.
+With `enabled` unset, nothing is sent to the laptop.
+The server's side runs only on Linux.
+
+## Take over on the laptop when the server is down
+
+```sh
+tether takeover          # on the laptop: carry on with every mirrored tree here
+tether takeover --force  # the same, though the server still answers
+```
+
+`takeover` makes the laptop the writer of every tree the mirror holds there, and lists each with the `claude --resume` commands to carry on with, to run in the tree.
+It first checks the server is down: when `tether connect` says it is connected, or the server answers `ssh <host> true` within 10 seconds all told, it warns and takes nothing over without `--force`, since the two would then go on apart.
+A laptop that is offline itself reaches nothing, which counts as the server being down.
+It runs with or without `tether connect`, as after the laptop restarts, and leaves a running one as it is, so the clipboard and the proxy carry on.
+It prints when the laptop was last in touch with the server, the time the last message arrived from it, which `tether connect` writes down about every 30 seconds while the link is up, so a laptop waking from sleep does not count its wake, and marks a tree that was not fully caught up when the link dropped, as when a catch-up or a bundle was cut off part way.
+Each tree lists its Claude sessions last on its current branch with something said in them, newest first, at most 5 and how many older, each with its title, or its first prompt, and how long ago it last changed.
+Sessions are read from the folder the laptop's first `folders` template names, `~/.claude/projects/{key}` by default.
+To run the app, `keel stack up` in its tree; tether does not start it.
+What is taken over is kept in `~/.local/state/tether/mirror/takeover.json`, written through to the disk, so it outlasts `tether connect`, a reboot and a power cut, with how each tree stood: its HEAD, branch, the git tree of its working files not ignored, and the length and BLAKE3 hash of each file in its folders, which handing it back compares with the server's.
+From then on the laptop writes nothing of the server's to those trees or their repositories, and tells the hub each time it joins, so a server that comes back sends them nothing, and `tether status` and `tether mirror status` there warn that the laptop has taken each over and that work in it on the server blocks handing it back.
+When `tether connect` is still linked to the server, as with `--force`, `takeover` tells the server through it at once rather than at the next join.
+Running `takeover` again changes nothing and lists the trees again; a tree mirrored since is taken over then.
+A takeover waits for a write of the server's already under way on the laptop to finish before it records how the trees stand, and none starts after it.
+
+## Hand the trees back to the server
+
+```sh
+tether handback                # on the laptop, once the server is back: the server writes the trees again
+tether handback --keep laptop  # in a tree changed on both, the laptop's version wins
+tether handback --keep server  # in a tree changed on both, the server's version wins
+```
+
+`handback` gives every tree taken over back to the server, through `tether connect`, and fails with a message when it is not linked to the server rather than starting a link of its own.
+For each tree it sends what changed on the laptop since the takeover: new commits as a git bundle, the branch moved to them, the files changed since, whole, and the lines added to its transcripts and run files.
+The server checks each tree first, and the tree stays with the laptop, named with the reason, when a process on the server has its working directory in it, given by its pid and command, or when the server changed it too since the takeover: its HEAD, branch, working files not ignored, or a file in its folders, such as a transcript added to on both sides.
+`--keep laptop` or `--keep server` says which version wins in every tree changed on both.
+The losing side is saved first, where it was: its working files as a commit on its HEAD, under `refs/tether/kept/<time>` in its repository, and its changed transcripts and run files copied to `~/.local/state/tether/kept/<time>/`, by their path under the home directory.
+`handback` prints where each went.
+With `--keep server`, the laptop's changed transcripts and run files are removed only once every tree has landed, so the server's come back whole, and a handback run again after one that failed reuses the same saved copy.
+A tree made on the laptop during the takeover goes too: any worktree of the laptop's copy at a path the server lacks, even one taken over that the server removed meanwhile, is made on the server at the same path with `git worktree add`, on its branch or detached, with its files that differ from HEAD and its transcripts and run files sent whole.
+A branch made on the laptop is made on the server only where it has no branch of that name; one made there meanwhile counts as moved on both.
+Such a tree is a plain git worktree that treehouse has not provisioned, so its ignored files, such as `.env` and dependencies, are not there, and `handback` says so, or that the tree was made again where the server had removed it.
+Trees and branches made on the laptop go only with every tree of their repository, as once the server writes a repository again the mirror removes any tree or branch of it the server lacks: while one tree of it stays with the laptop, every tree of it stays.
+A path the server cannot use, as one with files in it, a worktree of another repository, one inside another tree or checkout, one below a link, or one outside the server's home or mirror roots, keeps the repository on the laptop, named with what holds it, until it is freed and `handback` runs again.
+The server holds what the laptop sends and writes it into a tree only at the end, after checking the tree still stands as the laptop last saw it, unless the laptop's version wins over the server's, that each branch and HEAD is where the laptop says, and that each path to make a tree at is still free; otherwise it changes nothing.
+So a handback cut off part way leaves the server as it was, and running it again starts afresh; a tree or branch made for a return that fails at its last steps is removed again.
+It refuses any object id that is not 40 or 64 lowercase hex characters, any branch name git would not take or that holds a space or a control character, and any path to make a tree at that is not absolute and written plainly.
+Once a tree has landed, the server compares it again, and the laptop gives it back only when the server has it as the laptop does.
+The laptop clears its record of each tree handed back only after every tree sent has landed, then the server writes it again and mirrors it to the laptop, catching up from where the handback left it, without sending back what the handback wrote.
+While a tree is handed back, the server writes into nothing but it and its folders, and no path the laptop sends may leave them.
+Running `handback` again hands back what is still the laptop's.
 
 ## Share a port with your phone
 

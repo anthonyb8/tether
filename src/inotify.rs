@@ -7,6 +7,7 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
@@ -17,6 +18,8 @@ pub struct Inotify(File);
 
 /// One change in a watched directory.
 pub struct Event {
+    /// The watch it came from, as [`Inotify::add`] returned it.
+    pub wd: i32,
     pub mask: u32,
     /// The name of the file in the directory, empty for the directory itself.
     pub name: OsString,
@@ -36,6 +39,12 @@ impl Inotify {
 
     /// Watches `path` for the events in `mask`.
     pub fn watch(&self, path: &Path, mask: u32) -> Result<()> {
+        self.add(path, mask).map(drop)
+    }
+
+    /// Watches `path` for the events in `mask`, and returns the watch, which
+    /// names it in each [`Event`].
+    pub fn add(&self, path: &Path, mask: u32) -> Result<i32> {
         let c_path = CString::new(path.as_os_str().as_bytes())?;
         // SAFETY: c_path is NUL-terminated and outlives the call.
         let watch = unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), c_path.as_ptr(), mask) };
@@ -43,13 +52,44 @@ impl Inotify {
             return Err(std::io::Error::last_os_error())
                 .with_context(|| format!("could not watch {}", path.display()));
         }
-        Ok(())
+        Ok(watch)
     }
 
-    /// Blocks until there are events, and returns them.
-    pub fn read(&mut self) -> Result<Vec<Event>> {
+    /// Stops the watch `wd`, which ends with an `IN_IGNORED` event for it.
+    pub fn remove(&self, wd: i32) {
+        // SAFETY: inotify_rm_watch takes plain integers; a watch already
+        // gone fails with EINVAL, which is fine.
+        unsafe { libc::inotify_rm_watch(self.0.as_raw_fd(), wd) };
+    }
+
+    /// Waits up to `timeout` for events, and says whether there are any.
+    pub fn ready(&self, timeout: Duration) -> Result<bool> {
+        let mut poll = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: poll reads and writes the one pollfd it is given.
+        let ready = unsafe { libc::poll(&mut poll, 1, ms) };
+        match ready {
+            n if n > 0 => Ok(true),
+            0 => Ok(false),
+            _ => {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    return Ok(false);
+                }
+                Err(err).context("could not wait on inotify")
+            }
+        }
+    }
+
+    /// Blocks until there are events, and returns them. Takes `&self`, so
+    /// one thread can add watches while another reads.
+    pub fn read(&self) -> Result<Vec<Event>> {
         let mut buf = [0u8; 4096];
-        let len = self.0.read(&mut buf).context("could not read inotify")?;
+        let len = (&self.0).read(&mut buf).context("could not read inotify")?;
         let mut events = Vec::new();
         let mut at = 0;
         while at + HEAD <= len {
@@ -61,6 +101,7 @@ impl Inotify {
             let name = &buf[at + HEAD..at + HEAD + event.len as usize];
             let name = OsStr::from_bytes(name.split(|&b| b == 0).next().unwrap_or_default());
             events.push(Event {
+                wd: event.wd,
                 mask: event.mask,
                 name: name.to_os_string(),
             });
@@ -79,7 +120,7 @@ pub fn wait_for(
     wanted: impl Fn(&OsStr) -> bool,
     there: impl Fn() -> bool,
 ) -> Result<()> {
-    let mut inotify = Inotify::new()?;
+    let inotify = Inotify::new()?;
     inotify.watch(dir, libc::IN_CREATE | libc::IN_MOVED_TO)?;
     // It may have appeared between the caller's try and the watch.
     if there() {

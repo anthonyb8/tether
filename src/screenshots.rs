@@ -360,7 +360,7 @@ mod watch {
                 next = name.to_os_string();
                 above.pop();
             }
-            let mut inotify = Inotify::new()?;
+            let inotify = Inotify::new()?;
             let watched = inotify.watch(
                 &above,
                 libc::IN_CREATE
@@ -405,7 +405,7 @@ mod watch {
 
     /// Passes each file finished in `dir` to `found` until `dir` goes.
     fn saved(dir: &Path, found: &mpsc::Sender<Found>) -> Result<()> {
-        let mut inotify = Inotify::new()?;
+        let inotify = Inotify::new()?;
         // Closed after writing, or moved in whole, so only a finished file.
         let watched = inotify.watch(
             dir,

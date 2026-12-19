@@ -20,7 +20,8 @@
 //! ([`crate::clipboard`]). The bytes of every image copied are kept here
 //! ([`crate::images`]), for the server to paste and the laptops to fetch,
 //! and each screenshot a laptop takes is saved in `~/Screenshots`
-//! ([`crate::screenshots`]).
+//! ([`crate::screenshots`]). It mirrors the server's trees to each laptop
+//! that has the mirror on ([`crate::mirror`]).
 //!
 //! In production it runs as a systemd user service, started on demand by its
 //! socket, which the first relay sets up. Without systemd it is started by the
@@ -44,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use crate::clipboard::{self, TEXT};
 use crate::images::{self, MAX_IMAGE, Store};
 use crate::link::{Failed, Link, MAX_MESSAGE};
-use crate::protocol::{Ack, Blob, Clip, Hash, Image, Request};
+use crate::protocol::{Ack, Blob, Clip, Hash, Image, Request, Writing};
 use crate::standin::{Answer, Board};
 use crate::{bench, config, screenshots, service, spawn};
 
@@ -59,6 +60,14 @@ const START_TIMEOUT: Duration = Duration::from_secs(3);
 
 const SOCKET_UNIT: &str = "tether-hub.socket";
 const SERVICE_UNIT: &str = "tether-hub.service";
+
+/// Why the server mirrors nothing: off on macOS, or its settings unread,
+/// which the hub said when it started.
+const MIRROR_OFF: &str = if cfg!(target_os = "linux") {
+    "the server's ~/.config/tether/mirror.toml could not be read; see the hub's log"
+} else {
+    "trees are mirrored only from a Linux server"
+};
 
 /// `tether.sock` in tether's runtime directory.
 pub fn socket_path() -> Result<PathBuf> {
@@ -98,6 +107,12 @@ pub fn hub() -> Result<()> {
     let images = Store::hub()
         .inspect_err(|err| eprintln!("tether hub: images will not be shared: {err:#}"))
         .ok();
+    #[cfg(target_os = "linux")]
+    let mirror = crate::mirror::Settings::load()
+        .and_then(|settings| crate::mirror::server::Server::new(settings.roots, settings.folders))
+        .inspect_err(|err| eprintln!("tether hub: trees will not be mirrored: {err:#}"))
+        .ok()
+        .map(Arc::new);
     let hub = Arc::new(Hub {
         laptops: Mutex::new(Vec::new()),
         changed: Condvar::new(),
@@ -105,6 +120,8 @@ pub fn hub() -> Result<()> {
         clipboard: Mutex::new(None),
         images,
         me: crate::laptop::hostname(),
+        #[cfg(target_os = "linux")]
+        mirror,
     });
     let serving = Arc::clone(&hub);
     thread::spawn(move || {
@@ -197,6 +214,9 @@ struct Hub {
     images: Option<Store>,
     /// The server's name, as the origin of what is copied on it.
     me: String,
+    /// The mirror, `None` when its settings cannot be read.
+    #[cfg(target_os = "linux")]
+    mirror: Option<Arc<crate::mirror::server::Server>>,
 }
 
 /// Which file a tether binary is, to notice when an upgrade replaces it.
@@ -281,6 +301,8 @@ impl Hub {
         }
         let acks = match serde_json::from_str::<Request>(&line) {
             Ok(Request::Status) => self.status(),
+            Ok(Request::MirrorStatus) => self.mirror_status(),
+            Ok(Request::MirrorProbe { path, hash }) => vec![self.mirror_probe(&path, &hash)],
             Ok(request) => self.forward(request).into_iter().collect(),
             Err(err) => vec![Ack::error(format!("bad request: {err}"))],
         };
@@ -324,6 +346,11 @@ impl Hub {
             let link = Arc::clone(&link);
             thread::spawn(move || link.request(Request::Clipboard { clip }));
         }
+        #[cfg(target_os = "linux")]
+        if let Some(mirror) = self.mirror.clone() {
+            let (machine, link) = (machine.clone(), Arc::clone(&link));
+            thread::spawn(move || mirror.joined(machine, link));
+        }
         let (hub, from) = (Arc::clone(self), Arc::clone(&link));
         link.serve(reader, move |request| match request {
             Request::Ping => Ack::ok(),
@@ -331,8 +358,19 @@ impl Hub {
             Request::Image { hash, data } => hub.keep(&hash, &data.0),
             Request::Fetch { hash } => hub.fetch(&hash),
             Request::Screenshot { image } => hub.screenshot(&machine, &image),
+            Request::MirrorStatus => hub.mirror_status_for(&from),
+            Request::MirrorWriting { writing } => hub.mirror_writing(&from, writing),
+            request @ (Request::MirrorCompare { .. }
+            | Request::MirrorPiece { .. }
+            | Request::MirrorReturn { .. }
+            | Request::MirrorFiles { .. }
+            | Request::MirrorFolder { .. }) => hub.mirror_handback(&from, request),
             _ => Ack::error("the server does not take this request from the laptop"),
         });
+        #[cfg(target_os = "linux")]
+        if let Some(mirror) = &self.mirror {
+            mirror.left(&link);
+        }
         self.laptops
             .lock()
             .unwrap()
@@ -582,6 +620,67 @@ impl Hub {
         }
     }
 
+    /// One ack per laptop the mirror was asked of, for `tether mirror
+    /// status` on the server.
+    fn mirror_status(&self) -> Vec<Ack> {
+        #[cfg(target_os = "linux")]
+        if let Some(mirror) = &self.mirror {
+            return mirror.status();
+        }
+        vec![Ack::error(MIRROR_OFF)]
+    }
+
+    /// Answers `tether bench`'s probe once a laptop holds it.
+    fn mirror_probe(&self, path: &str, hash: &Hash) -> Ack {
+        #[cfg(target_os = "linux")]
+        if let Some(mirror) = &self.mirror {
+            return mirror.probe(path, hash);
+        }
+        let _ = (path, hash);
+        Ack::error(MIRROR_OFF)
+    }
+
+    /// The mirror's ack for the laptop on `link`, for `tether mirror
+    /// status` there.
+    fn mirror_status_for(&self, link: &Arc<Link>) -> Ack {
+        #[cfg(target_os = "linux")]
+        if let Some(mirror) = &self.mirror {
+            return mirror.status_for(link);
+        }
+        let _ = link;
+        Ack::error(MIRROR_OFF)
+    }
+
+    /// Records the trees the laptop on `link` took over since it joined.
+    fn mirror_writing(&self, link: &Arc<Link>, writing: Vec<Writing>) -> Ack {
+        #[cfg(target_os = "linux")]
+        if let Some(mirror) = &self.mirror {
+            return mirror.taken_over(link, writing);
+        }
+        let _ = (link, writing);
+        Ack::error(MIRROR_OFF)
+    }
+
+    /// Answers a request of a handback from the laptop on `link`.
+    fn mirror_handback(&self, link: &Arc<Link>, request: Request) -> Ack {
+        #[cfg(target_os = "linux")]
+        if let Some(mirror) = &self.mirror {
+            return mirror.handback(link, request);
+        }
+        let _ = (link, request);
+        Ack::error(MIRROR_OFF)
+    }
+
+    /// The trees the laptop on `link` took over.
+    fn writing(&self, link: &Arc<Link>) -> Vec<Writing> {
+        #[cfg(target_os = "linux")]
+        if let Some(mirror) = &self.mirror {
+            return mirror.writing_for(link);
+        }
+        let _ = link;
+        Vec::new()
+    }
+
     /// One ack per connected laptop, the newest first.
     fn status(&self) -> Vec<Ack> {
         self.laptops
@@ -593,6 +692,7 @@ impl Hub {
                 laptop: Some(laptop.name.clone()),
                 connected_secs: Some(laptop.since.elapsed().as_secs()),
                 upgrade: laptop.upgrade.clone(),
+                writing: self.writing(&laptop.link),
                 ..Ack::ok()
             })
             .collect()
@@ -618,8 +718,11 @@ impl Hub {
             return Some(Ack {
                 relay_cpu_us: ack
                     .relay_cpu_us
-                    .zip(crate::bench::cpu_us())
+                    .zip(crate::bench::idle_cpu_us())
                     .map(|(relay, hub)| relay + hub),
+                mirror_cpu_us: ack
+                    .mirror_cpu_us
+                    .map(|others| others + crate::bench::mirror_cpu_us()),
                 ..ack
             });
         }

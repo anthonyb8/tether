@@ -54,12 +54,43 @@ pub fn write(state: &State) {
 }
 
 /// The state of a `connect` that is still running.
-fn read() -> Option<State> {
+pub fn read() -> Option<State> {
     let text = std::fs::read_to_string(path().ok()?).ok()?;
     let state: State = serde_json::from_str(&text).ok()?;
     // SAFETY: signal 0 only checks that the process exists.
     let alive = unsafe { libc::kill(state.pid as libc::pid_t, 0) } == 0;
     alive.then_some(state)
+}
+
+/// Where the time this laptop was last in touch with the server is kept:
+/// in the state directory, not the runtime one, so it outlasts a reboot,
+/// after which `tether takeover` reads it.
+fn contact_path() -> Result<PathBuf> {
+    Ok(config::state_dir()?.join("last-contact"))
+}
+
+/// Records that something arrived from the server `at`, in seconds since
+/// the Unix epoch. A failure only costs `tether takeover` its freshness
+/// line, so it is not worth stopping the connection for.
+pub fn record_contact(at: u64) {
+    let Ok(path) = contact_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, at.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// When this laptop was last in touch with the server, in seconds since the
+/// Unix epoch, `None` when it never recorded it.
+pub fn last_contact() -> Option<u64> {
+    std::fs::read_to_string(contact_path().ok()?)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// Whether a `tether connect` is running on this machine.

@@ -450,7 +450,10 @@ fn bench_times_a_1_mb_screenshot_from_the_laptop() {
         .unwrap();
     let report = stdout(&out);
     eprintln!("{report}");
-    let line = report.lines().last().unwrap_or_default();
+    let line = report
+        .lines()
+        .find(|line| line.starts_with("screenshot"))
+        .unwrap_or_default();
     assert!(line.starts_with("screenshot    1 MB in "), "{report}");
     // Whether it is within budget says little of a debug build sharing the
     // machine with every other test; that it was timed, whole, says the

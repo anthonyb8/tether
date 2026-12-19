@@ -6,9 +6,16 @@ use crate::bench;
 use crate::browser;
 use crate::clipboard::Clipboard;
 use crate::config::Settings;
+use crate::mirror::laptop::Mirror;
 use crate::protocol::{Ack, Blob, Request, check_url};
 
-pub fn handle(request: Request, settings: &Settings, clipboard: &Clipboard) -> Ack {
+pub fn handle(
+    request: Request,
+    settings: &Settings,
+    clipboard: &Clipboard,
+    mirror: &Mirror,
+) -> Ack {
+    let _charge = request.is_mirror().then(bench::Charge::start);
     match request {
         Request::Open { url } => match check_url(&url) {
             Ok(()) => match browser::launch(settings, Some(&url)) {
@@ -24,7 +31,8 @@ pub fn handle(request: Request, settings: &Settings, clipboard: &Clipboard) -> A
         Request::Status => Ack::error("status is answered by the hub"),
         Request::Ping => Ack::ok(),
         Request::Usage => Ack {
-            laptop_cpu_us: bench::cpu_us(),
+            laptop_cpu_us: bench::idle_cpu_us(),
+            mirror_cpu_us: Some(bench::mirror_cpu_us()),
             ..Ack::ok()
         },
         Request::Clipboard { clip } => clipboard.receive(&clip),
@@ -35,6 +43,30 @@ pub fn handle(request: Request, settings: &Settings, clipboard: &Clipboard) -> A
             image: Some(Blob(bench::sample())),
             ..Ack::ok()
         },
+        Request::MirrorHello { home } => mirror.hello(&home),
+        Request::MirrorPiece { repo, offset, data } => mirror.piece(&repo, offset, &data.0),
+        Request::Mirror { repo, bundle } => mirror.apply(&repo, bundle),
+        Request::MirrorFiles {
+            repo,
+            tree,
+            changes,
+        } => mirror.files(&repo, &tree, &changes),
+        Request::MirrorFolder {
+            repo,
+            tree,
+            folder,
+            changes,
+        } => mirror.folder(&repo, &tree, &folder, &changes),
+        Request::MirrorManifest { repo, tree } => mirror.manifest(&repo, &tree),
+        Request::MirrorCaughtUp { repo, tree } => mirror.caught_up(&repo, &tree),
+        Request::MirrorGone { repo } => mirror.gone(&repo),
+        Request::MirrorStatus | Request::MirrorProbe { .. } => {
+            Ack::error("the mirror's status is answered by the hub")
+        }
+        Request::MirrorWriting { .. }
+        | Request::MirrorCompare { .. }
+        | Request::MirrorReturn { .. }
+        | Request::MirrorHandback { .. } => Ack::error("the laptop sends this, not the server"),
     }
 }
 

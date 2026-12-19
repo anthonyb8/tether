@@ -73,7 +73,7 @@ impl Sandbox {
         // run from one inherits, so a connect is not taken for the
         // background one, which asks the real systemd for the desktop.
         // And no cache directory but the sandbox's, where the hub keeps
-        // images.
+        // images, nor state directory, where the mirror keeps its copies.
         cmd.args(args)
             .env("PATH", path)
             .env("HOME", &self.dir)
@@ -81,6 +81,7 @@ impl Sandbox {
             .env_remove("INVOCATION_ID")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env_remove("TETHER_HOST")
             .env_remove("TETHER_PORT")
             // Nor the X11 display of the desktop the tests run in, whose
@@ -453,7 +454,7 @@ pub mod wire {
 
     use serde::{Deserialize, Serialize};
 
-    pub const HELLO: &str = r#"{"type":"hello","version":5}"#;
+    pub const HELLO: &str = r#"{"type":"hello","version":6}"#;
 
     /// The streams, by their byte.
     pub const CONTROL: u8 = 0;
@@ -462,16 +463,324 @@ pub mod wire {
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub enum Request {
-        Open { url: String },
-        Notify { text: String },
+        Open {
+            url: String,
+        },
+        Notify {
+            text: String,
+        },
         Status,
         Ping,
         Usage,
-        Clipboard { clip: Clip },
-        Image { hash: [u8; 32], data: Vec<u8> },
-        Fetch { hash: [u8; 32] },
-        Screenshot { image: Image },
+        Clipboard {
+            clip: Clip,
+        },
+        Image {
+            hash: [u8; 32],
+            data: Vec<u8>,
+        },
+        Fetch {
+            hash: [u8; 32],
+        },
+        Screenshot {
+            image: Image,
+        },
         Sample,
+        MirrorHello {
+            home: String,
+        },
+        MirrorPiece {
+            repo: String,
+            offset: u64,
+            data: Vec<u8>,
+        },
+        Mirror {
+            repo: Repo,
+            bundle: u64,
+        },
+        MirrorStatus,
+        MirrorFiles {
+            repo: String,
+            tree: String,
+            changes: Vec<Change>,
+        },
+        MirrorProbe {
+            path: String,
+            hash: [u8; 32],
+        },
+        MirrorFolder {
+            repo: String,
+            tree: String,
+            folder: String,
+            changes: Vec<Change>,
+        },
+        MirrorManifest {
+            repo: String,
+            tree: String,
+        },
+        MirrorCaughtUp {
+            repo: String,
+            tree: String,
+        },
+        MirrorGone {
+            repo: String,
+        },
+        MirrorWriting {
+            writing: Vec<Writing>,
+        },
+        MirrorCompare {
+            repo: String,
+            branches: Vec<Ref>,
+            trees: Vec<Since>,
+            made: Vec<String>,
+        },
+        MirrorReturn {
+            repo: String,
+            bundle: u64,
+            moves: Vec<Move>,
+            trees: Vec<Returning>,
+            made: Vec<Made>,
+        },
+        MirrorHandback {
+            keep: Option<Keep>,
+        },
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Keep {
+        Laptop,
+        Server,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Since {
+        pub tree: String,
+        pub head: String,
+        pub branch: Option<String>,
+        pub files: String,
+        pub outside: Vec<Entry>,
+        pub folders: Vec<Holding>,
+        pub since: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Entry {
+        pub path: String,
+        pub mode: u32,
+        pub oid: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Handback {
+        pub compared: Option<Compared>,
+        pub handed: Vec<Handed>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Compared {
+        pub branches: Vec<Tip>,
+        pub trees: Vec<Stood>,
+        pub made: Vec<Place>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Place {
+        pub tree: String,
+        pub taken: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Tip {
+        pub name: String,
+        pub oid: String,
+        pub holds: bool,
+        pub checked_out: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Stood {
+        pub tree: String,
+        pub missing: Option<String>,
+        pub busy: Vec<Busy>,
+        pub head: String,
+        pub branch: Option<String>,
+        pub files: String,
+        pub changed: Vec<String>,
+        pub folders: Vec<Holding>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Busy {
+        pub pid: u32,
+        pub command: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Move {
+        pub name: String,
+        pub from: String,
+        pub to: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Returning {
+        pub tree: String,
+        pub head: String,
+        pub branch: Option<String>,
+        pub save: bool,
+        pub aside: Vec<String>,
+        pub since: Since,
+        pub seen: Stood,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Made {
+        pub tree: String,
+        pub head: String,
+        pub branch: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Handed {
+        pub tree: String,
+        pub left: Option<String>,
+        pub saved: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Manifest {
+        pub head: String,
+        pub files: Vec<Outside>,
+        pub folders: Vec<Holding>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Outside {
+        pub path: String,
+        pub held: Option<Held>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Held {
+        pub hash: [u8; 32],
+        pub kind: Kind,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Kind {
+        File,
+        Exec,
+        Link,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Holding {
+        pub folder: String,
+        pub files: Vec<Kept>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Kept {
+        pub path: String,
+        pub len: u64,
+        pub hash: [u8; 32],
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Change {
+        File {
+            path: String,
+            data: Vec<u8>,
+            exec: bool,
+        },
+        Link {
+            path: String,
+            target: String,
+        },
+        Removed {
+            path: String,
+        },
+        Append {
+            path: String,
+            offset: u64,
+            data: Vec<u8>,
+        },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Length {
+        pub path: String,
+        pub len: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Repo {
+        pub source: String,
+        pub branches: Vec<Branch>,
+        pub remotes: Vec<Remote>,
+        pub trees: Vec<Tree>,
+        pub tracking: Vec<Ref>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Ref {
+        pub name: String,
+        pub oid: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Branch {
+        pub name: String,
+        pub oid: String,
+        pub upstream: Option<Upstream>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Upstream {
+        pub remote: String,
+        pub merge: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Remote {
+        pub name: String,
+        pub url: String,
+        pub fetch: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Tree {
+        pub path: String,
+        pub branch: Option<String>,
+        pub oid: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Have {
+        pub source: String,
+        pub oids: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct TreeStatus {
+        pub path: String,
+        pub branch: Option<String>,
+        pub oid: String,
+        pub state: TreeState,
+        pub stale: bool,
+        pub skipped: Vec<String>,
+        pub caught_up: Option<u64>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum TreeState {
+        InStep,
+        Behind(u64),
+        Copying,
+        Waiting,
+        Refused(String),
+        Failed(String),
+        TakenOver,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,6 +810,20 @@ pub mod wire {
         pub upgrade: Option<String>,
         pub missing: bool,
         pub image: Option<Vec<u8>>,
+        pub holding: Option<Vec<Have>>,
+        pub trees: Vec<TreeStatus>,
+        pub mirror_cpu_us: Option<u64>,
+        pub mirror_bytes: Option<u64>,
+        pub lengths: Vec<Length>,
+        pub manifest: Option<Box<Manifest>>,
+        pub writing: Vec<Writing>,
+        pub handback: Option<Box<Handback>>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Writing {
+        pub repo: String,
+        pub tree: String,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
