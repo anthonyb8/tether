@@ -90,6 +90,7 @@ debug port: up: http://127.0.0.1:9222 on server drives the tether browser
 It says nothing of the browser itself: with the forward up and no tether browser open, the MCP cannot connect until you run `tether browser`.
 
 The forward is an SSH connection of its own, so a port already taken on the server costs only the forward: `tether connect` keeps the rest up and tries again, up to every 30 s.
+After sleep or a change of Wi-Fi it can take half a minute longer than the rest to come back, until the server lets go of the old connection's port.
 It comes and goes with the main connection, and needs nothing new from the tether on the server.
 A `LocalForward` or `RemoteForward` for the server in your `~/.ssh/config` stops it, since the main connection already holds that port; `tether status` shows ssh's error.
 An sshd with `GatewayPorts yes` opens every forwarded port to its network whatever tether asks for.

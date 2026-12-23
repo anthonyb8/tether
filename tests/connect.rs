@@ -714,6 +714,23 @@ fn a_debug_port_taken_on_the_server_leaves_the_connection_up_and_is_retried() {
 }
 
 #[test]
+fn the_laptop_keeps_telling_the_debug_forwards_server_it_is_there() {
+    let sandbox = debug_laptop(
+        "debug-heartbeat",
+        "browser = \"chromium\"\ndebug_port = 9333\n",
+        "echo tether-debug-up; read beat && echo heard > \"$HOME/heard\"; exec sleep 30",
+    );
+    let port = free_port();
+    let _connect = run_connect(&sandbox, port);
+    // Well inside the 30 seconds after which the server gives up on it.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !sandbox.dir.join("heard").exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(sandbox.dir.join("heard").exists(), "no heartbeat");
+}
+
+#[test]
 fn a_server_that_opens_the_debug_port_to_its_network_is_not_asked_again() {
     let sandbox = debug_laptop(
         "debug-exposed",

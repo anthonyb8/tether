@@ -8,7 +8,7 @@
 //! would take the proxy and the relay down with it. It runs only while the
 //! main connection is up, and the server needs no tether for it.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -27,6 +27,12 @@ use crate::connect::{Backoff, STABLE, proxy_up};
 /// may print something first.
 const UP: &str = "tether-debug-up";
 const EXPOSED: &str = "tether-debug-exposed";
+
+/// How often the laptop sends the server a line to say it is still there, and
+/// how long the server hears none before it ends the connection: as long as
+/// the laptop's own ssh takes to notice a dead link.
+const HEARTBEAT: Duration = Duration::from_secs(10);
+const SILENCE: Duration = Duration::from_secs(30);
 
 /// The running debug ssh's pid, for connect's signal handler; 0 without one.
 pub static SSH_PID: AtomicI32 = AtomicI32::new(0);
@@ -147,6 +153,7 @@ fn forward(
         Err(err) => return Some(format!("could not run ssh: {err}")),
     };
     SSH_PID.store(child.id() as i32, Ordering::SeqCst);
+    let mut to_server = child.stdin.take().unwrap();
     let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let to = events.clone();
     thread::spawn(move || {
@@ -173,8 +180,14 @@ fn forward(
     let refused = format!("remote port forwarding failed for listen port {port}");
     let mut why = None;
     let mut last = None;
+    let mut beat = Instant::now() + HEARTBEAT;
     let stopped = loop {
-        match received.recv() {
+        match received.recv_timeout(beat.saturating_duration_since(Instant::now())) {
+            Err(RecvTimeoutError::Timeout) => {
+                // A failure means ssh is ending, which Ended says.
+                let _ = to_server.write_all(b"\n");
+                beat = Instant::now() + HEARTBEAT;
+            }
             Ok(Event::Up) => {
                 eprintln!("tether: debug port forwarded to 127.0.0.1:{port} on {host}");
                 write_status(&format!(
@@ -195,7 +208,7 @@ fn forward(
             }
             Ok(Event::Said(line)) => last = Some(line),
             Ok(Event::Ended) => break false,
-            Ok(Event::Stop) | Err(_) => break true,
+            Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => break true,
         }
     };
     if stopped {
@@ -244,8 +257,8 @@ fn ssh(settings: &Settings, port: u16) -> Command {
         .args(["-o", "ConnectTimeout=10"])
         .args(["-o", "BatchMode=yes"])
         .arg(&settings.host)
-        .arg(remote(port))
-        .stdin(Stdio::null())
+        .arg(remote(port, SILENCE))
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
@@ -259,12 +272,25 @@ fn ssh(settings: &Settings, port: u16) -> Command {
 /// client asks for, so it first looks for that, in Linux's list of listening
 /// sockets, and ends the connection if so.
 ///
-/// The blank line every 10 seconds is for the server's side: an sshd with
-/// nothing to send can take hours to notice a laptop that went away without
-/// a word, holding the port against the next connection all that time.
-fn remote(port: u16) -> String {
+/// Then it listens for the laptop's heartbeat, and without one for `silence`
+/// ends the connection by stopping the sshd process that serves it, its own
+/// nearest ancestor of that name. A laptop back from sleep or on another
+/// Wi-Fi can have a new address, from which it cannot close its old
+/// connection, and an sshd left waiting holds the port against the new one
+/// for a quarter of an hour or more. Without `timeout`, as on macOS, it sends
+/// a line of its own instead, which at least has TCP notice in that time.
+fn remote(port: u16, silence: Duration) -> String {
+    let silence = silence.as_secs();
     format!(
-        "sh -c 'if grep -qsE \" 0+:{port:04X} 0+:0000 0A \" /proc/net/tcp /proc/net/tcp6; then echo {EXPOSED}; exit 1; fi; echo {UP}; while sleep 10 && echo; do :; done'"
+        "sh -c '\
+         if grep -qsE \" 0+:{port:04X} 0+:0000 0A \" /proc/net/tcp /proc/net/tcp6; then echo {EXPOSED}; exit 1; fi; \
+         echo {UP}; \
+         if ! command -v timeout >/dev/null; then while sleep 10 && echo; do :; done; exit; fi; \
+         while timeout {silence} sh -c \"read -r beat\"; do :; done; \
+         p=$$; \
+         while p=$(ps -o ppid= -p $p | tr -d \" \"); [ \"${{p:-0}}\" -gt 1 ]; do \
+         case $(ps -o comm= -p $p) in *sshd*) kill $p; exit;; esac; \
+         done'"
     )
 }
 
@@ -294,4 +320,51 @@ pub fn clear_status() {
 pub fn status_line() -> Option<String> {
     let status = std::fs::read_to_string(status_path().ok()?).ok()?;
     Some(format!("debug port: {}", status.trim()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A laptop back on another address cannot reach its old connection to
+    /// close it, so the server has to, or its sshd keeps the port.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_laptop_gone_silent_has_its_connection_ended_by_the_server() {
+        // A stand-in for the connection's own sshd, which runs the command
+        // and, as a real one with a dead peer does, outlives it.
+        let dir = std::env::temp_dir().join(format!("tether-debug-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sshd = dir.join("sshd-session");
+        std::fs::write(&sshd, "#!/bin/sh\nsh -c \"$1\"\nexec sleep 20\n").unwrap();
+        std::fs::set_permissions(&sshd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut session = Command::new(&sshd)
+            .arg(remote(9, Duration::from_secs(1)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut laptop = session.stdin.take().unwrap();
+        for _ in 0..8 {
+            laptop.write_all(b"\n").unwrap();
+            thread::sleep(Duration::from_millis(250));
+        }
+        let while_heard = session.try_wait().unwrap();
+
+        // Silent from here, its end still open.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ended = None;
+        while ended.is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+            ended = session.try_wait().unwrap();
+        }
+        let _ = session.kill();
+        let _ = session.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(while_heard, None, "ended while the laptop was there");
+        assert!(ended.is_some(), "still up with the laptop gone");
+    }
 }
