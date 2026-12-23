@@ -1,5 +1,5 @@
 # Every push and pull request is checked for formatting, lints and tests, on
-# both systems tether runs on.
+# Linux. macOS is not checked: waiting for a runner held changes up.
 name: CI
 
 on:
@@ -12,11 +12,7 @@ permissions:
 
 jobs:
   check:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -33,8 +29,7 @@ jobs:
       # GNOME is shared through; and a headless mutter with XWayland, D-Bus
       # and python3-gi, for a virtual keyboard, so one test copies on a real
       # GNOME. Elsewhere they skip.
-      - if: runner.os == 'Linux'
-        run: |
+      - run: |
           sudo apt-get update
           sudo apt-get install -y sway wl-clipboard xvfb xclip mutter xwayland dbus-daemon python3-gi
       - run: cargo fmt --check
@@ -43,8 +38,7 @@ jobs:
       # boot runs only without the X11 socket directory, which installing X
       # makes, so it runs first without it. mutter wants the directory
       # root's and open to all, as a desktop makes it, for the rest.
-      - if: runner.os == 'Linux'
-        run: |
+      - run: |
           if [ -e /tmp/.X11-unix ]; then sudo rmdir /tmp/.X11-unix; fi
           cargo test --locked --test x11 a_connect_started_before_any_x_server_waits_for_the_socket_directory_too -- --exact
           sudo install -d -m 1777 -o root -g root /tmp/.X11-unix

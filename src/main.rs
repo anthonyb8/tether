@@ -4,6 +4,7 @@ mod cli;
 mod clipboard;
 mod config;
 mod connect;
+mod debug;
 mod hub;
 mod images;
 #[cfg(target_os = "linux")]

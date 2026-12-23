@@ -91,7 +91,10 @@ impl Drop for Group {
 }
 
 /// Starts a headless X server at `number`, killed when dropped, and
-/// returns once it takes connections.
+/// returns once it answers them. Its socket takes connections before that,
+/// while it is still starting, for over a second the first time a machine runs
+/// it. It is told not to reset once the last client leaves, as the one asking
+/// here may be.
 fn xvfb(number: u16, log: &Path) -> Group {
     let log = fs::File::create(log).unwrap();
     let child = Command::new("Xvfb")
@@ -102,6 +105,7 @@ fn xvfb(number: u16, log: &Path) -> Group {
             "-screen",
             "0",
             "64x64x24",
+            "-noreset",
         ])
         .stdout(log.try_clone().unwrap())
         .stderr(log)
@@ -111,11 +115,27 @@ fn xvfb(number: u16, log: &Path) -> Group {
     let xvfb = Group(child);
     let socket = format!("/tmp/.X11-unix/X{number}");
     let deadline = Instant::now() + Duration::from_secs(10);
-    while UnixStream::connect(&socket).is_err() {
+    while !answers(&socket) {
         assert!(Instant::now() < deadline, "Xvfb did not start");
         thread::sleep(Duration::from_millis(20));
     }
     xvfb
+}
+
+/// Whether the X server at `socket` lets a client in: X11's opening request,
+/// little-endian, for version 11.0 with no authorization, to which a yes
+/// starts with a 1.
+fn answers(socket: &str) -> bool {
+    let Ok(mut server) = UnixStream::connect(socket) else {
+        return false;
+    };
+    let _ = server.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut reply = [0; 1];
+    server
+        .write_all(&[b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        .and_then(|()| server.read_exact(&mut reply))
+        .is_ok()
+        && reply == [1]
 }
 
 /// A laptop whose desktop is like GNOME's: a Wayland desktop offering no

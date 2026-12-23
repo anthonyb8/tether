@@ -4,16 +4,16 @@ Your laptop and phone, tethered to the box your code runs on.
 
 ## Install
 
-On Linux or macOS (x86_64 or arm64):
+On Linux (x86_64 or arm64):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/anthonyb8/tether/main/install.sh | sh
 ```
 
 It installs the latest release to `~/.local/bin` when that is on PATH, else `/usr/local/bin`, after checking the download against its published SHA-256.
-On Linux it also adds `tether browser` to your app launcher (rofi, GNOME, KDE and the like), through `~/.local/share/applications/tether-browser.desktop`.
+It also adds `tether browser` to your app launcher (rofi, GNOME, KDE and the like), through `~/.local/share/applications/tether-browser.desktop`.
 Set `TETHER_VERSION=v0.0.1` before `sh` to install a specific release.
-From source: `cargo install --git https://github.com/anthonyb8/tether`.
+From source, the only way on macOS, which releases no longer cover or test: `cargo install --git https://github.com/anthonyb8/tether`.
 
 ## Connect the laptop
 
@@ -55,6 +55,47 @@ Each setting comes from the command line, then the environment, then `~/.config/
 | Local SOCKS port | `TETHER_PORT` | `port` | `1080` |
 | Browser, a command or path | | `browser` | the first Chromium-family browser found, else Firefox |
 | Screenshot folder to send from, Linux only | | `screenshots` | Spectacle's, `Screenshots` in the pictures folder `~/.config/user-dirs.dirs` names, else `~/Pictures/Screenshots` |
+| Port on which the tether browser can be driven, see below | | `debug_port` | unset: it cannot be |
+
+### Drive the tether browser from the server
+
+An agent on the server can drive the tether browser on your laptop, over the Chrome DevTools Protocol (CDP).
+It is off unless you turn it on, in `~/.config/tether/config.toml` on the laptop:
+
+```toml
+debug_port = 9222
+```
+
+**Whatever can reach that port fully controls the tether browser's profile.**
+It can read and act in every page, use every site you are signed in to there, and copy the cookies that keep you signed in.
+The port has no password, so that means any process on the laptop or the server, another user's included.
+Set it only when you trust everyone with an account on both machines, and keep sign-ins you would not hand to an agent out of that profile.
+
+Then run `tether connect` again, close every tether browser window, and run `tether browser`: a browser that is already open does not start listening.
+`tether browser` starts Chromium listening on the laptop's `127.0.0.1`, and `tether connect` forwards the same port from the server's `127.0.0.1`.
+Pick a port nothing else uses on either machine: if another program on the laptop holds it, that program is what the server reaches.
+
+On the server, point a CDP browser MCP at the port, such as [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) in Claude Code:
+
+```sh
+claude mcp add chrome-devtools --scope user -- npx -y chrome-devtools-mcp@latest --browser-url=http://127.0.0.1:9222
+```
+
+`tether status` on the laptop says whether the port is forwarded, or why not:
+
+```
+debug port: up: http://127.0.0.1:9222 on server drives the tether browser
+```
+
+It says nothing of the browser itself: with the forward up and no tether browser open, the MCP cannot connect until you run `tether browser`.
+
+The forward is an SSH connection of its own, so a port already taken on the server costs only the forward: `tether connect` keeps the rest up and tries again, up to every 30 s.
+After sleep or a change of Wi-Fi it can take half a minute longer than the rest to come back, until the server lets go of the old connection's port.
+It comes and goes with the main connection, and needs nothing new from the tether on the server.
+A `LocalForward` or `RemoteForward` for the server in your `~/.ssh/config` stops it, since the main connection already holds that port; `tether status` shows ssh's error.
+An sshd with `GatewayPorts yes` opens every forwarded port to its network whatever tether asks for.
+On a Linux server tether notices, closes the forward at once and does not try again until `tether connect` is restarted; on any other server, check that setting yourself.
+Firefox is not supported: with `debug_port` set it opens as usual, and `tether browser` and `tether status` say it cannot be driven.
 
 ## Open tabs on the laptop from the server
 
@@ -303,4 +344,4 @@ Bump `version` in `Cargo.toml`, then push a matching tag:
 git tag v0.0.1 && git push origin v0.0.1
 ```
 
-`.github/workflows/release.yml` refuses a tag that does not match `Cargo.toml`, runs the tests, builds static musl binaries for Linux and native binaries for macOS, each for x86_64 and arm64, and publishes them with checksums as a GitHub release.
+`.github/workflows/release.yml` refuses a tag that does not match `Cargo.toml`, runs the tests, builds static musl binaries for Linux on x86_64 and arm64, and publishes them with checksums as a GitHub release.
