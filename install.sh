@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs the latest tether release on Linux or macOS:
+# Installs the latest tether release on Linux:
 #   curl -fsSL https://raw.githubusercontent.com/anthonyb8/tether/main/install.sh | sh
 # Set TETHER_VERSION (e.g. v0.0.1) to install a specific release instead.
 set -eu
@@ -8,8 +8,7 @@ REPO="anthonyb8/tether"
 
 case "$(uname -s)" in
   Linux) OS="linux" ;;
-  Darwin) OS="darwin" ;;
-  *) echo "tether ships Linux and macOS builds only; elsewhere: cargo install --git https://github.com/${REPO}" >&2; exit 1 ;;
+  *) echo "tether ships Linux builds only; elsewhere: cargo install --git https://github.com/${REPO}" >&2; exit 1 ;;
 esac
 
 case "$(uname -m)" in
@@ -47,13 +46,7 @@ echo "Downloading tether ${VERSION} for ${OS}/${ARCH}..."
 curl -fsSL "$URL" -o "${TMPDIR}/${FILENAME}"
 curl -fsSL "${URL}.sha256" -o "${TMPDIR}/${FILENAME}.sha256"
 
-# macOS has shasum but not sha256sum; both read the same checksum file.
-if command -v sha256sum >/dev/null; then
-  CHECK="sha256sum -c"
-else
-  CHECK="shasum -a 256 -c"
-fi
-(cd "$TMPDIR" && $CHECK "${FILENAME}.sha256" >/dev/null 2>&1) || {
+(cd "$TMPDIR" && sha256sum -c "${FILENAME}.sha256" >/dev/null 2>&1) || {
   echo "Checksum mismatch for ${FILENAME}; nothing was installed" >&2
   exit 1
 }
@@ -73,14 +66,13 @@ fi
 
 echo "tether ${VERSION} installed to ${INSTALL_DIR}/tether"
 
-# On Linux, a launcher entry for tether browser, so app launchers such as
+# A launcher entry for tether browser, so app launchers such as
 # rofi, GNOME and KDE find it. It names the binary by its full path, since a
 # launcher started at login may not have INSTALL_DIR on its PATH. Rewritten on
 # every install, so it follows the binary if it moves.
-if [ "$OS" = "linux" ]; then
-  APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-  mkdir -p "$APPS_DIR"
-  cat > "${APPS_DIR}/tether-browser.desktop" <<DESKTOP
+APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p "$APPS_DIR"
+cat > "${APPS_DIR}/tether-browser.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=tether browser
@@ -92,8 +84,7 @@ Terminal=false
 Categories=Network;WebBrowser;Development;
 Keywords=tether;proxy;localhost;server;
 DESKTOP
-  if command -v update-desktop-database >/dev/null; then
-    update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
-  fi
-  echo "Added tether browser to your app launcher"
+if command -v update-desktop-database >/dev/null; then
+  update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
 fi
+echo "Added tether browser to your app launcher"

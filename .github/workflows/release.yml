@@ -1,4 +1,4 @@
-# Pushing a v* tag builds static Linux binaries and macOS binaries and
+# Pushing a v* tag builds static Linux binaries and
 # publishes them, with checksums, as a GitHub release that install.sh
 # downloads from.
 name: Release
@@ -23,16 +23,6 @@ jobs:
             arch: arm64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
-          # Both macOS builds run on Apple silicon: the Intel one is a cross
-          # build, which Xcode's toolchain does natively.
-          - os: darwin
-            arch: amd64
-            runner: macos-15
-            target: x86_64-apple-darwin
-          - os: darwin
-            arch: arm64
-            runner: macos-15
-            target: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7.0.1
