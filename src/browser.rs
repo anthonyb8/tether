@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::config::{self, Settings};
 use crate::service::desktop_env;
@@ -53,6 +53,7 @@ pub fn launch(settings: &Settings, url: Option<&str>) -> Result<()> {
         cmd.args(chromium_args(
             &config::dir()?.join("chromium"),
             settings.port,
+            settings.debug_port,
         ));
         if let Some(url) = url {
             cmd.arg(url);
@@ -67,9 +68,22 @@ pub fn launch(settings: &Settings, url: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// The flags that make a Chromium profile the tether browser.
-fn chromium_args(profile: &Path, port: u16) -> Vec<String> {
-    vec![
+/// Whether the browser tether would open can be driven through `debug_port`,
+/// or why not.
+pub fn check_debuggable(settings: &Settings) -> Result<()> {
+    if is_firefox(&find(settings.browser.as_deref())?) {
+        bail!(
+            "debug_port does not work with Firefox; it needs a Chromium-family browser, set as browser in ~/.config/tether/config.toml"
+        );
+    }
+    Ok(())
+}
+
+/// The flags that make a Chromium profile the tether browser, listening for
+/// the Chrome DevTools Protocol on `debug_port` if any. Chrome takes that
+/// only for a profile other than the default, which this one is.
+fn chromium_args(profile: &Path, port: u16, debug_port: Option<u16>) -> Vec<String> {
+    let mut args = vec![
         format!("--user-data-dir={}", profile.display()),
         format!("--proxy-server=socks5://127.0.0.1:{port}"),
         // Removes Chromium's built-in bypass for localhost, which is the
@@ -78,7 +92,12 @@ fn chromium_args(profile: &Path, port: u16) -> Vec<String> {
         "--proxy-bypass-list=<-loopback>".into(),
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
-    ]
+    ];
+    if let Some(debug_port) = debug_port {
+        args.push(format!("--remote-debugging-port={debug_port}"));
+        args.push("--remote-debugging-address=127.0.0.1".into());
+    }
+    args
 }
 
 fn is_firefox(browser: &Path) -> bool {
@@ -149,6 +168,11 @@ pub fn browser(host: Option<String>) -> Result<()> {
     let settings = Settings::load(host.clone())?;
     if !crate::connect::proxy_up(settings.port) {
         crate::service::start(host)?;
+    }
+    if settings.debug_port.is_some()
+        && let Err(err) = check_debuggable(&settings)
+    {
+        eprintln!("tether: {err:#}");
     }
     launch(&settings, None)
 }

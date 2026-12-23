@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 const DEFAULT_HOST: &str = "server";
@@ -21,6 +21,7 @@ pub struct File {
     pub port: Option<u16>,
     pub browser: Option<String>,
     pub screenshots: Option<String>,
+    pub debug_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +32,10 @@ pub struct Settings {
     /// The folder screenshots are saved in, `None` for the desktop's own
     /// ([`crate::screenshots::folder`]).
     pub screenshots: Option<PathBuf>,
+    /// The loopback port, on the laptop and the server alike, on which the
+    /// tether browser takes the Chrome DevTools Protocol ([`crate::debug`]);
+    /// `None`, the default, for not at all.
+    pub debug_port: Option<u16>,
 }
 
 impl Settings {
@@ -53,6 +58,13 @@ impl Settings {
                 .with_context(|| format!("TETHER_PORT={port} is not a port (1 to 65535)"))?,
             None => file.port.unwrap_or(DEFAULT_PORT),
         };
+        if let Some(debug_port) = file.debug_port {
+            ensure!(debug_port != 0, "debug_port = 0 is not a port (1 to 65535)");
+            ensure!(
+                debug_port != port,
+                "debug_port = {debug_port} is the SOCKS proxy's port; pick another"
+            );
+        }
         let host = host
             .or_else(|| env("TETHER_HOST").filter(|v| !v.is_empty()))
             .or(file.host)
@@ -68,6 +80,7 @@ impl Settings {
             port,
             browser: file.browser,
             screenshots,
+            debug_port: file.debug_port,
         })
     }
 }
@@ -181,6 +194,20 @@ mod tests {
             s.screenshots,
             Some(PathBuf::from("/home/me/Pictures/Shots"))
         );
+    }
+
+    #[test]
+    fn a_debug_port_that_could_never_work_is_refused() {
+        for (debug_port, why) in [(0, "not a port"), (1080, "SOCKS proxy's port")] {
+            let file = File {
+                debug_port: Some(debug_port),
+                ..File::default()
+            };
+            let err = Settings::resolve(None, env(&[]), file)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(why), "{err}");
+        }
     }
 
     #[test]

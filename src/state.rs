@@ -133,6 +133,9 @@ pub fn status() -> Result<()> {
                 println!("{upgrade}");
             }
             println!("{}", crate::clipboard::status_line());
+            if let Some(debug) = crate::debug::status_line() {
+                println!("{debug}");
+            }
             Ok(())
         }
         None => {

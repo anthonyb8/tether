@@ -569,3 +569,225 @@ fn mismatched_server(test: &str, hello: &str, upgrade: &str) {
     assert!(proxy_up, "the proxy is down");
     assert_eq!(sandbox.calls("ssh").lines().count(), 1, "it reconnected");
 }
+
+/// A laptop with `config` as its config file, and an ssh that logs in, opens
+/// the proxy and stays up. The debug forward's ssh, told apart by its `-R`,
+/// writes its pid to `debug.pid` and runs `debug` instead.
+fn debug_laptop(test: &str, config: &str, debug: &str) -> Sandbox {
+    let sandbox = Sandbox::new(test);
+    std::fs::create_dir_all(sandbox.dir.join("run")).unwrap();
+    std::fs::create_dir_all(sandbox.dir.join(".config/tether")).unwrap();
+    sandbox.write(".config/tether/config.toml", config);
+    sandbox.fake("chromium", "");
+    sandbox.fake("firefox", "");
+    listening_ssh(&sandbox);
+    let main = std::fs::read_to_string(sandbox.dir.join("bin/ssh")).unwrap();
+    // The stand-in logs its arguments itself, so drop the main one's two
+    // first lines, its shebang and its log.
+    let main = main.splitn(3, '\n').nth(2).unwrap();
+    sandbox.fake(
+        "ssh",
+        &format!(
+            "case \"$*\" in *'-R '*) echo $$ > '{}'\n{debug}\n;; esac\n{main}",
+            sandbox.dir.join("debug.pid").display()
+        ),
+    );
+    sandbox
+}
+
+fn run_connect(sandbox: &Sandbox, port: u16) -> Running<'_> {
+    Running {
+        sandbox,
+        connect: sandbox
+            .tether(&["connect", "--foreground", "devbox"])
+            .env("TETHER_PORT", port.to_string())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    }
+}
+
+/// The arguments `tether browser` starts `browser` with, and what it says.
+fn launched(sandbox: &Sandbox, browser: &str, port: u16) -> (String, String) {
+    let out = sandbox
+        .tether(&["browser"])
+        .env("TETHER_PORT", port.to_string())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    wait_for(|| sandbox.calls(browser).ends_with('\n'));
+    (sandbox.calls(browser), stderr(&out))
+}
+
+/// The debug forward's ssh, up until killed, as a server that opened the
+/// port runs it.
+const DEBUG_UP: &str = "echo tether-debug-up; exec sleep 30";
+
+#[test]
+fn without_a_debug_port_ssh_and_the_browser_run_as_ever() {
+    let sandbox = debug_laptop("debug-unset", "browser = \"chromium\"\n", DEBUG_UP);
+    let port = free_port();
+    let _connect = run_connect(&sandbox, port);
+    wait_for(|| status(&sandbox, port).status.success());
+    let (chromium, _) = launched(&sandbox, "chromium", port);
+
+    assert_eq!(
+        chromium,
+        format!(
+            "--user-data-dir={} --proxy-server=socks5://127.0.0.1:{port} --proxy-bypass-list=<-loopback> --no-first-run --no-default-browser-check\n",
+            sandbox.dir.join(".config/tether/chromium").display()
+        )
+    );
+    let ssh = sandbox.calls("ssh");
+    assert_eq!(ssh.lines().count(), 1, "{ssh}");
+    assert!(
+        ssh.starts_with(&format!(
+            "-D 127.0.0.1:{port} -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o BatchMode=yes devbox sh -c "
+        )),
+        "{ssh}"
+    );
+    let report = stdout(&status(&sandbox, port));
+    assert!(!report.contains("debug port"), "{report}");
+}
+
+#[test]
+fn a_debug_port_opens_in_the_browser_and_is_forwarded_by_an_ssh_of_its_own() {
+    let sandbox = debug_laptop(
+        "debug-set",
+        "browser = \"chromium\"\ndebug_port = 9333\n",
+        DEBUG_UP,
+    );
+    let port = free_port();
+    let mut running = run_connect(&sandbox, port);
+    wait_for(|| {
+        stdout(&status(&sandbox, port))
+            .contains("debug port: up: http://127.0.0.1:9333 on devbox drives the tether browser")
+    });
+    let (chromium, _) = launched(&sandbox, "chromium", port);
+
+    assert!(
+        chromium.ends_with(" --remote-debugging-port=9333 --remote-debugging-address=127.0.0.1\n"),
+        "{chromium}"
+    );
+    let ssh = sandbox.calls("ssh");
+    let (main, debug): (Vec<&str>, Vec<&str>) = ssh.lines().partition(|l| l.contains("-D "));
+    assert_eq!((main.len(), debug.len()), (1, 1), "{ssh}");
+    assert!(!main[0].contains("-R"), "{ssh}");
+    assert!(
+        debug[0].starts_with("-R 127.0.0.1:9333:127.0.0.1:9333 "),
+        "{ssh}"
+    );
+
+    // Stopping connect, as `kill` or a closed terminal would, stops both.
+    let pid = std::fs::read_to_string(sandbox.dir.join("debug.pid")).unwrap();
+    assert!(alive(&pid));
+    std::process::Command::new("kill")
+        .arg(running.connect.id().to_string())
+        .status()
+        .unwrap();
+    running.connect.wait().unwrap();
+    wait_for(|| !alive(&pid));
+}
+
+#[test]
+fn a_debug_port_taken_on_the_server_leaves_the_connection_up_and_is_retried() {
+    let sandbox = debug_laptop(
+        "debug-taken",
+        "browser = \"chromium\"\ndebug_port = 9333\n",
+        "echo 'Error: remote port forwarding failed for listen port 9333' >&2; exit 255",
+    );
+    let port = free_port();
+    let _connect = run_connect(&sandbox, port);
+    wait_for(|| sandbox.calls("ssh").matches("-R ").count() >= 2);
+
+    let out = status(&sandbox, port);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    assert!(
+        report.contains(
+            "debug port: off: devbox would not listen on 127.0.0.1:9333; it is likely in use there"
+        ),
+        "{report}"
+    );
+    let ssh = sandbox.calls("ssh");
+    assert_eq!(ssh.matches("-D ").count(), 1, "it reconnected: {ssh}");
+}
+
+#[test]
+fn a_server_that_opens_the_debug_port_to_its_network_is_not_asked_again() {
+    let sandbox = debug_laptop(
+        "debug-exposed",
+        "browser = \"chromium\"\ndebug_port = 9333\n",
+        "echo tether-debug-exposed; exit 1",
+    );
+    let port = free_port();
+    let _connect = run_connect(&sandbox, port);
+    let off = || {
+        stdout(&status(&sandbox, port))
+            .contains("debug port: off: devbox's sshd has GatewayPorts yes")
+    };
+    wait_for(off);
+
+    // Nor when the main connection comes back, past the first retry's wait.
+    std::process::Command::new("kill")
+        .arg(
+            std::fs::read_to_string(sandbox.dir.join("ssh.pid"))
+                .unwrap()
+                .trim(),
+        )
+        .status()
+        .unwrap();
+    wait_for(|| sandbox.calls("ssh").matches("-D ").count() == 2 && off());
+    thread::sleep(Duration::from_millis(1500));
+    let ssh = sandbox.calls("ssh");
+    assert_eq!(ssh.matches("-R ").count(), 1, "{ssh}");
+    assert!(off());
+}
+
+#[test]
+fn the_debug_forward_comes_back_with_the_connection() {
+    let sandbox = debug_laptop(
+        "debug-reconnect",
+        "browser = \"chromium\"\ndebug_port = 9333\n",
+        DEBUG_UP,
+    );
+    let port = free_port();
+    let _connect = run_connect(&sandbox, port);
+    let up = || stdout(&status(&sandbox, port)).contains("debug port: up");
+    wait_for(up);
+    let read = |name: &str| std::fs::read_to_string(sandbox.dir.join(name)).unwrap();
+    let debug = read("debug.pid");
+
+    // The main connection drops, as after sleep.
+    std::process::Command::new("kill")
+        .arg(read("ssh.pid").trim())
+        .status()
+        .unwrap();
+    wait_for(|| !alive(&debug));
+    wait_for(|| read("debug.pid") != debug && up());
+}
+
+#[test]
+fn a_debug_port_with_firefox_is_refused_by_name_and_the_browser_still_opens() {
+    let sandbox = debug_laptop(
+        "debug-firefox",
+        "browser = \"firefox\"\ndebug_port = 9333\n",
+        DEBUG_UP,
+    );
+    let port = free_port();
+    let _connect = run_connect(&sandbox, port);
+    wait_for(|| status(&sandbox, port).status.success());
+    let (firefox, said) = launched(&sandbox, "firefox", port);
+
+    assert!(firefox.starts_with("--profile "), "{firefox}");
+    assert!(!firefox.contains("9333"), "{firefox}");
+    let why = "debug_port does not work with Firefox";
+    assert!(said.contains(why), "{said}");
+    let report = stdout(&status(&sandbox, port));
+    assert!(
+        report.contains(&format!("debug port: off: {why}")),
+        "{report}"
+    );
+    let ssh = sandbox.calls("ssh");
+    assert!(!ssh.contains("-R "), "{ssh}");
+}

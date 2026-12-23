@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::clipboard::Clipboard;
 use crate::config::Settings;
+use crate::debug;
 use crate::laptop;
 use crate::link::{self, Link};
 use crate::mirror::laptop::Mirror;
@@ -24,7 +25,7 @@ use crate::state::{self, State};
 
 /// A connection that stayed up this long was healthy, so the next drop starts
 /// the backoff from the bottom again.
-const STABLE: Duration = Duration::from_secs(30);
+pub const STABLE: Duration = Duration::from_secs(30);
 
 /// How often the time the last frame arrived from the server is written
 /// down while the link is up: the time of the frame, never of the writing,
@@ -47,6 +48,7 @@ pub fn connect(host: Option<String>) -> Result<()> {
     let settings = Settings::load(host)?;
     let me = laptop::hostname();
     stop_ssh_with_us();
+    debug::clear_status();
     // For the life of the process, across connections, so a copy made while
     // reconnecting is still seen, and kept here.
     let clipboard = Clipboard::start(me.clone());
@@ -180,6 +182,8 @@ fn session(
         })
     };
 
+    // Stopped on every way out of here, before the next connection.
+    let debug = debug::Forward::start(settings);
     if relay.is_some() {
         serve(&mut child, settings, said_hello, clipboard, mirror);
     } else {
@@ -187,6 +191,7 @@ fn session(
     }
     let status = child.wait()?;
     SSH_PID.store(0, Ordering::SeqCst);
+    drop(debug);
     ended.store(true, Ordering::SeqCst);
     let _ = watcher.join();
     Ok(status)
@@ -263,18 +268,20 @@ fn serve(
 }
 
 /// Makes a signal that ends connect (Ctrl-C, a closed terminal, kill, the
-/// service stopping) end its ssh too. Otherwise ssh can outlive it, holding
-/// the proxy port, for as long as the browser keeps connections open.
+/// service stopping) end its ssh too, and the debug forward's. Otherwise ssh
+/// can outlive it, holding the proxy port, for as long as the browser keeps
+/// connections open.
 fn stop_ssh_with_us() {
     extern "C" fn on_signal(signal: libc::c_int) {
-        let pid = SSH_PID.load(Ordering::SeqCst);
-        // SAFETY: kill and _exit are async-signal-safe.
-        unsafe {
+        for pid in [&SSH_PID, &debug::SSH_PID] {
+            let pid = pid.load(Ordering::SeqCst);
             if pid > 0 {
-                libc::kill(pid, libc::SIGTERM);
+                // SAFETY: kill is async-signal-safe.
+                unsafe { libc::kill(pid, libc::SIGTERM) };
             }
-            libc::_exit(128 + signal);
         }
+        // SAFETY: _exit is async-signal-safe.
+        unsafe { libc::_exit(128 + signal) };
     }
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         // SAFETY: on_signal only calls async-signal-safe functions.
